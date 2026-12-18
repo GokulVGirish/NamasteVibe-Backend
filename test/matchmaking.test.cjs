@@ -24,10 +24,10 @@ async function setup(t) {
   };
 }
 
-async function search(user, mode = "text") {
+async function search(user, mode = "text", receiverId) {
   // Wait for server processing before sending events from a different client.
   const received = once(user.peer, "find_match");
-  user.socket.emit("find_match", { mode });
+  user.socket.emit("find_match", { mode, receiverId });
   await received;
 }
 
@@ -38,6 +38,34 @@ async function expectMatch(first, second, mode = "text") {
   assert.deepEqual(await a, [{ userId: second.id, isMaster: false }]);
   assert.deepEqual(await b, [{ userId: first.id, isMaster: true }]);
 }
+
+test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const notified = once(a.socket, "handle-next");
+  b.socket.disconnect();
+  await notified;
+  await search(a);
+  await expectMatch(a, await join());
+});
+
+test("Next keeps both former partners waiting for different users", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const notified = once(b.socket, "handle-next");
+  await search(a, "text", b.id);
+  await notified;
+  await search(b);
+  await search(b);
+  await expectMatch(a, await join());
+  await expectMatch(b, await join());
+});
 
 test("text and video searches match independently", { timeout: 5000 }, async (t) => {
   const join = await setup(t);

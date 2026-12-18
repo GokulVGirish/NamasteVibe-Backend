@@ -65,5 +65,11 @@ class Queue {
   peek(): string | null {
     return this.head ? this.head.value : null;
   }
+  find(eligible: (id: string) => boolean): string | null {
+    for (let person = this.head; person; person = person.next) {
+      if (eligible(person.value)) return person.value;
+    }
+    return null;
+  }
 }
 export default Queue;

@@ -3,10 +3,11 @@ import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
 
-const onlineUsers: { [key: string]: string } = {};
-const queue = new Queue();
-
-const initializeSocket = (server: HttpServer): void => {
+const initializeSocket = (server: HttpServer) => {
+  const onlineUsers: Record<string, string> = Object.create(null);
+  const queues = { text: new Queue(), video: new Queue() };
+  const partners = new Map<string, string>();
+  const previous = new Map<string, string>();
   const io = new SocketIoServer(server, {
     cors: {
       origin: process.env.ORIGIN,
@@ -18,45 +19,45 @@ const initializeSocket = (server: HttpServer): void => {
     
     const userId = uuidv4();
     onlineUsers[userId] = socket.id;
-    console.log("online users",onlineUsers)
-    console.log(`User joined with UUID: ${userId}, Socket ID: ${socket.id}`);
+    socket.emit("user_id", userId);
 
-  
-      socket.emit("user_id", userId);
-  
+    const leaveQueue = () => {
+      queues.text.remove(userId);
+      queues.video.remove(userId);
+    };
+
+    const endMatch = () => {
+      const partner = partners.get(userId);
+      if (!partner) return;
+      partners.delete(userId);
+      partners.delete(partner);
+      previous.set(userId, partner);
+      previous.set(partner, userId);
+      io.to(onlineUsers[partner]).emit("handle-next");
+    };
 
     socket.on("find_match", (data) => {
-      console.log("find _ match")
+      const mode: unknown = data?.mode;
+      if (mode !== "text" && mode !== "video") return;
+      const queue = queues[mode];
+      // Ignore duplicate searches and delayed Next events from an older match.
+      if (partners.has(userId) && partners.get(userId) !== data.receiverId) return;
+      if (queue.find((id) => id === userId)) return;
+      endMatch();
+      leaveQueue();
 
-      if (data?.receiverId) {
-        console.log("in receiver id",data.receiverId)
-        const receiverSocketId = onlineUsers[data.receiverId];
-        if (receiverSocketId) {
-          io.to(receiverSocketId).emit("handle-next");
-        }
-      }
-
-      if (!queue.isEmpty()) {
-        console.log("if")
-        const matchedUserId = queue.dequeue();
-        if (matchedUserId) {
-          const matchedSocketId = onlineUsers[matchedUserId];
-          if (matchedSocketId) {
-            socket.emit("match_found", {
-              userId: matchedUserId,
-              isMaster: true,
-            });
-            io.to(matchedSocketId).emit("match_found", {
-              userId,
-              isMaster: false,
-            });
-          }
-        }
-      } else {
-        console.log("else dequeued")
-    
+      const match = queue.find(
+        (id) => previous.get(userId) !== id && previous.get(id) !== userId
+      );
+      if (!match) {
         queue.enqueue(userId);
+        return;
       }
+      queue.remove(match);
+      partners.set(userId, match);
+      partners.set(match, userId);
+      socket.emit("match_found", { userId: match, isMaster: true });
+      io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
     });
     socket.on("candidate", ({ from, to, candidate }) => {
       const receiver = onlineUsers[to];
@@ -78,26 +79,19 @@ const initializeSocket = (server: HttpServer): void => {
       const receiver = onlineUsers[to];
       if (receiver) io.to(receiver).emit("typing");
     });
-    socket.on("assist-partner", (to) => {
-      const receiver = onlineUsers[to];
-      if (receiver) io.to(receiver).emit("handle-next");
+    socket.on("assist-partner", () => {
+      leaveQueue();
+      endMatch();
     });
 
     socket.on("disconnect", () => {
-      
-      // console.log(`User disconnected: ${socket.id}`);
-      const userEntry = Object.entries(onlineUsers).find(
-        ([_, id]) => id === socket.id
-      );
-      if (userEntry) {
-        const [disconnectedUserId] = userEntry;
-        delete onlineUsers[disconnectedUserId];
-        console.log(`Removed user with UUID: ${disconnectedUserId}`);
-        queue.remove(disconnectedUserId);
-      }
-      socket.removeAllListeners();
+      endMatch();
+      previous.delete(userId);
+      delete onlineUsers[userId];
+      leaveQueue();
     });
   });
+  return io;
 };
 
 export default initializeSocket;

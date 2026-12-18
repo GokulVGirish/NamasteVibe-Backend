@@ -6,9 +6,11 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const socket_io_1 = require("socket.io");
 const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
-const onlineUsers = {};
-const queue = new queue_1.default();
 const initializeSocket = (server) => {
+    const onlineUsers = Object.create(null);
+    const queues = { text: new queue_1.default(), video: new queue_1.default() };
+    const partners = new Map();
+    const previous = new Map();
     const io = new socket_io_1.Server(server, {
         cors: {
             origin: process.env.ORIGIN,
@@ -18,39 +20,43 @@ const initializeSocket = (server) => {
     io.on("connection", (socket) => {
         const userId = (0, uuid_1.v4)();
         onlineUsers[userId] = socket.id;
-        console.log("online users", onlineUsers);
-        console.log(`User joined with UUID: ${userId}, Socket ID: ${socket.id}`);
         socket.emit("user_id", userId);
+        const leaveQueue = () => {
+            queues.text.remove(userId);
+            queues.video.remove(userId);
+        };
+        const endMatch = () => {
+            const partner = partners.get(userId);
+            if (!partner)
+                return;
+            partners.delete(userId);
+            partners.delete(partner);
+            previous.set(userId, partner);
+            previous.set(partner, userId);
+            io.to(onlineUsers[partner]).emit("handle-next");
+        };
         socket.on("find_match", (data) => {
-            console.log("find _ match");
-            if (data?.receiverId) {
-                console.log("in receiver id", data.receiverId);
-                const receiverSocketId = onlineUsers[data.receiverId];
-                if (receiverSocketId) {
-                    io.to(receiverSocketId).emit("handle-next");
-                }
-            }
-            if (!queue.isEmpty()) {
-                console.log("if");
-                const matchedUserId = queue.dequeue();
-                if (matchedUserId) {
-                    const matchedSocketId = onlineUsers[matchedUserId];
-                    if (matchedSocketId) {
-                        socket.emit("match_found", {
-                            userId: matchedUserId,
-                            isMaster: true,
-                        });
-                        io.to(matchedSocketId).emit("match_found", {
-                            userId,
-                            isMaster: false,
-                        });
-                    }
-                }
-            }
-            else {
-                console.log("else dequeued");
+            const mode = data?.mode;
+            if (mode !== "text" && mode !== "video")
+                return;
+            const queue = queues[mode];
+            // Ignore duplicate searches and delayed Next events from an older match.
+            if (partners.has(userId) && partners.get(userId) !== data.receiverId)
+                return;
+            if (queue.find((id) => id === userId))
+                return;
+            endMatch();
+            leaveQueue();
+            const match = queue.find((id) => previous.get(userId) !== id && previous.get(id) !== userId);
+            if (!match) {
                 queue.enqueue(userId);
+                return;
             }
+            queue.remove(match);
+            partners.set(userId, match);
+            partners.set(match, userId);
+            socket.emit("match_found", { userId: match, isMaster: true });
+            io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
         });
         socket.on("candidate", ({ from, to, candidate }) => {
             const receiver = onlineUsers[to];
@@ -73,22 +79,17 @@ const initializeSocket = (server) => {
             if (receiver)
                 io.to(receiver).emit("typing");
         });
-        socket.on("assist-partner", (to) => {
-            const receiver = onlineUsers[to];
-            if (receiver)
-                io.to(receiver).emit("handle-next");
+        socket.on("assist-partner", () => {
+            leaveQueue();
+            endMatch();
         });
         socket.on("disconnect", () => {
-            // console.log(`User disconnected: ${socket.id}`);
-            const userEntry = Object.entries(onlineUsers).find(([_, id]) => id === socket.id);
-            if (userEntry) {
-                const [disconnectedUserId] = userEntry;
-                delete onlineUsers[disconnectedUserId];
-                console.log(`Removed user with UUID: ${disconnectedUserId}`);
-                queue.remove(disconnectedUserId);
-            }
-            socket.removeAllListeners();
+            endMatch();
+            previous.delete(userId);
+            delete onlineUsers[userId];
+            leaveQueue();
         });
     });
+    return io;
 };
 exports.default = initializeSocket;

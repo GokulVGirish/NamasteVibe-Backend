@@ -3,10 +3,9 @@ import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
 
-const onlineUsers: { [key: string]: string } = {};
-const queue = new Queue();
-
-const initializeSocket = (server: HttpServer): void => {
+const initializeSocket = (server: HttpServer) => {
+  const onlineUsers: Record<string, string> = Object.create(null);
+  const queue = new Queue();
   const io = new SocketIoServer(server, {
     cors: {
       origin: process.env.ORIGIN,
@@ -18,19 +17,13 @@ const initializeSocket = (server: HttpServer): void => {
     
     const userId = uuidv4();
     onlineUsers[userId] = socket.id;
-    console.log("online users",onlineUsers)
-    console.log(`User joined with UUID: ${userId}, Socket ID: ${socket.id}`);
-
-  
-      socket.emit("user_id", userId);
-  
+    socket.emit("user_id", userId);
 
     socket.on("find_match", (data) => {
       // The first waiting user would otherwise be matched with themselves.
       if (queue.peek() === userId) return;
 
       if (data?.receiverId) {
-        console.log("in receiver id",data.receiverId)
         const receiverSocketId = onlineUsers[data.receiverId];
         if (receiverSocketId) {
           io.to(receiverSocketId).emit("handle-next");
@@ -38,7 +31,6 @@ const initializeSocket = (server: HttpServer): void => {
       }
 
       if (!queue.isEmpty()) {
-        console.log("if")
         const matchedUserId = queue.dequeue();
         if (matchedUserId) {
           const matchedSocketId = onlineUsers[matchedUserId];
@@ -54,8 +46,6 @@ const initializeSocket = (server: HttpServer): void => {
           }
         }
       } else {
-        console.log("else dequeued")
-    
         queue.enqueue(userId);
       }
     });
@@ -85,20 +75,11 @@ const initializeSocket = (server: HttpServer): void => {
     });
 
     socket.on("disconnect", () => {
-      
-      // console.log(`User disconnected: ${socket.id}`);
-      const userEntry = Object.entries(onlineUsers).find(
-        ([_, id]) => id === socket.id
-      );
-      if (userEntry) {
-        const [disconnectedUserId] = userEntry;
-        delete onlineUsers[disconnectedUserId];
-        console.log(`Removed user with UUID: ${disconnectedUserId}`);
-        queue.remove(disconnectedUserId);
-      }
-      socket.removeAllListeners();
+      delete onlineUsers[userId];
+      queue.remove(userId);
     });
   });
+  return io;
 };
 
 export default initializeSocket;

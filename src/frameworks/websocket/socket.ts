@@ -5,7 +5,7 @@ import Queue from "./queue";
 
 const initializeSocket = (server: HttpServer) => {
   const onlineUsers: Record<string, string> = Object.create(null);
-  const queue = new Queue();
+  const queues = { text: new Queue(), video: new Queue() };
   const io = new SocketIoServer(server, {
     cors: {
       origin: process.env.ORIGIN,
@@ -19,9 +19,18 @@ const initializeSocket = (server: HttpServer) => {
     onlineUsers[userId] = socket.id;
     socket.emit("user_id", userId);
 
+    const leaveQueue = () => {
+      queues.text.remove(userId);
+      queues.video.remove(userId);
+    };
+
     socket.on("find_match", (data) => {
+      const mode: unknown = data?.mode;
+      if (mode !== "text" && mode !== "video") return;
+      const queue = queues[mode];
       // The first waiting user would otherwise be matched with themselves.
       if (queue.peek() === userId) return;
+      leaveQueue();
 
       if (data?.receiverId) {
         const receiverSocketId = onlineUsers[data.receiverId];
@@ -70,13 +79,14 @@ const initializeSocket = (server: HttpServer) => {
       if (receiver) io.to(receiver).emit("typing");
     });
     socket.on("assist-partner", (to) => {
+      leaveQueue();
       const receiver = onlineUsers[to];
       if (receiver) io.to(receiver).emit("handle-next");
     });
 
     socket.on("disconnect", () => {
       delete onlineUsers[userId];
-      queue.remove(userId);
+      leaveQueue();
     });
   });
   return io;

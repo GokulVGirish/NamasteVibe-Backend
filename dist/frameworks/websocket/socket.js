@@ -8,7 +8,7 @@ const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
 const initializeSocket = (server) => {
     const onlineUsers = Object.create(null);
-    const queue = new queue_1.default();
+    const queues = { text: new queue_1.default(), video: new queue_1.default() };
     const io = new socket_io_1.Server(server, {
         cors: {
             origin: process.env.ORIGIN,
@@ -19,10 +19,19 @@ const initializeSocket = (server) => {
         const userId = (0, uuid_1.v4)();
         onlineUsers[userId] = socket.id;
         socket.emit("user_id", userId);
+        const leaveQueue = () => {
+            queues.text.remove(userId);
+            queues.video.remove(userId);
+        };
         socket.on("find_match", (data) => {
+            const mode = data?.mode;
+            if (mode !== "text" && mode !== "video")
+                return;
+            const queue = queues[mode];
             // The first waiting user would otherwise be matched with themselves.
             if (queue.peek() === userId)
                 return;
+            leaveQueue();
             if (data?.receiverId) {
                 const receiverSocketId = onlineUsers[data.receiverId];
                 if (receiverSocketId) {
@@ -71,13 +80,14 @@ const initializeSocket = (server) => {
                 io.to(receiver).emit("typing");
         });
         socket.on("assist-partner", (to) => {
+            leaveQueue();
             const receiver = onlineUsers[to];
             if (receiver)
                 io.to(receiver).emit("handle-next");
         });
         socket.on("disconnect", () => {
             delete onlineUsers[userId];
-            queue.remove(userId);
+            leaveQueue();
         });
     });
     return io;

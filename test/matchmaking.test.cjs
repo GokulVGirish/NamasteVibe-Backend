@@ -24,20 +24,41 @@ async function setup(t) {
   };
 }
 
-async function search(user) {
+async function search(user, mode = "text") {
   // Wait for server processing before sending events from a different client.
   const received = once(user.peer, "find_match");
-  user.socket.emit("find_match");
+  user.socket.emit("find_match", { mode });
   await received;
 }
 
-async function expectMatch(first, second) {
+async function expectMatch(first, second, mode = "text") {
   const a = once(first.socket, "match_found");
   const b = once(second.socket, "match_found");
-  await search(second);
+  await search(second, mode);
   assert.deepEqual(await a, [{ userId: second.id, isMaster: false }]);
   assert.deepEqual(await b, [{ userId: first.id, isMaster: true }]);
 }
+
+test("text and video searches match independently", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const text = await join();
+  const video = await join();
+  await search(text);
+  await search(video, "video");
+  await expectMatch(text, await join());
+  await expectMatch(video, await join(), "video");
+});
+
+test("switching modes removes the previous search", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const switching = await join();
+  await search(switching);
+  await search(switching, "video");
+  const text = await join();
+  await search(text);
+  await expectMatch(text, await join());
+  await expectMatch(switching, await join(), "video");
+});
 
 test("duplicate searches keep one waiting user", { timeout: 5000 }, async (t) => {
   const join = await setup(t);

@@ -59,25 +59,32 @@ const initializeSocket = (server: HttpServer) => {
       socket.emit("match_found", { userId: match, isMaster: true });
       io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
     });
-    socket.on("candidate", ({ from, to, candidate }) => {
-      const receiver = onlineUsers[to];
-      io.to(receiver).emit("candidate", { candidate, from, to });
+
+    const activePartner = (to: unknown) => {
+      const partner = partners.get(userId);
+      if (!partner || partner !== to) return;
+      return io.sockets.sockets.get(onlineUsers[partner]);
+    };
+
+    socket.on("candidate", (data) => {
+      activePartner(data?.to)?.emit("candidate", {
+        candidate: data.candidate,
+        from: userId,
+        to: data.to,
+      });
     });
-    socket.on("offer", ({ from, to, offer }) => {
-      const receiver = onlineUsers[to];
-      io.to(receiver).emit("offer", { offer, from });
+    socket.on("offer", (data) => {
+      activePartner(data?.to)?.emit("offer", { offer: data.offer, from: userId });
     });
-    socket.on("answer", ({ to, answer }) => {
-      const receiver = onlineUsers[to];
-      io.to(receiver).emit("answer", { answer });
+    socket.on("answer", (data) => {
+      activePartner(data?.to)?.emit("answer", { answer: data.answer });
     });
-    socket.on("message", ({ message, to }) => {
-      const receiver = onlineUsers[to];
-      io.to(receiver).emit("message", message);
+    socket.on("message", (data) => {
+      if (typeof data?.message !== "string" || !data.message.trim()) return;
+      activePartner(data.to)?.emit("message", data.message);
     });
     socket.on("typing", (to) => {
-      const receiver = onlineUsers[to];
-      if (receiver) io.to(receiver).emit("typing");
+      activePartner(to)?.emit("typing");
     });
     socket.on("assist-partner", () => {
       leaveQueue();

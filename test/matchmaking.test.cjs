@@ -39,6 +39,52 @@ async function expectMatch(first, second, mode = "text") {
   assert.deepEqual(await b, [{ userId: first.id, isMaster: true }]);
 }
 
+async function relayEvents(sender, recipient) {
+  const events = [];
+  const collect = (...args) => events.push(args);
+  recipient.socket.onAny(collect);
+  const to = recipient.id;
+  sender.socket.emit("message", null);
+  sender.socket.emit("message", { to, message: "  " });
+  sender.socket.emit("message", { to, message: "hello" });
+  sender.socket.emit("offer", { to, from: "fake", offer: { type: "offer" } });
+  sender.socket.emit("candidate", { to, from: "fake", candidate: { candidate: "ice" } });
+  sender.socket.emit("answer", { to, answer: { type: "answer" } });
+  // Flush both directions in packet order without relying on sleeps.
+  const processed = once(sender.peer, "typing");
+  sender.socket.emit("typing", to);
+  await processed;
+  const flushed = once(recipient.socket, "test-flush");
+  recipient.peer.emit("test-flush");
+  await flushed;
+  recipient.socket.offAny(collect);
+  return events.filter(([name]) => name !== "test-flush");
+}
+
+test("only current partners can exchange chat and signaling events", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  const other = await join();
+  await search(a, "video");
+  await expectMatch(a, b, "video");
+  assert.deepEqual(await relayEvents(other, b), []);
+  assert.deepEqual(await relayEvents(a, other), []);
+  assert.deepEqual(await relayEvents(a, b), [
+    ["message", "hello"],
+    ["offer", { from: a.id, offer: { type: "offer" } }],
+    ["candidate", { from: a.id, to: b.id, candidate: { candidate: "ice" } }],
+    ["answer", { answer: { type: "answer" } }],
+    ["typing"],
+  ]);
+  const notified = once(b.socket, "handle-next");
+  await search(a, "video", b.id);
+  await notified;
+  await expectMatch(a, other, "video");
+  assert.deepEqual(await relayEvents(a, b), []);
+  assert.deepEqual(await relayEvents(b, a), []);
+});
+
 test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {
   const join = await setup(t);
   const a = await join();

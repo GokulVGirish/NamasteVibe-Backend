@@ -26,7 +26,8 @@ const initializeSocket = (server: HttpServer): void => {
   
 
     socket.on("find_match", (data) => {
-      console.log("find _ match")
+      // The first waiting user would otherwise be matched with themselves.
+      if (queue.peek() === userId) return;
 
       if (data?.receiverId) {
         console.log("in receiver id",data.receiverId)

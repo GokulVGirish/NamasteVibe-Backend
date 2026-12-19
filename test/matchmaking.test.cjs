@@ -5,9 +5,9 @@ const { once } = require("node:events");
 const { io: connect } = require("socket.io-client");
 const initializeSocket = require("../dist/frameworks/websocket/socket").default;
 
-async function setup(t) {
+async function setup(t, now) {
   const server = createServer();
-  const io = initializeSocket(server);
+  const io = initializeSocket(server, now);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => io.close());
@@ -96,6 +96,62 @@ test("message length matches the browser limit and preserves Unicode", { timeout
   a.socket.emit("message", { to: b.id, message: limit + "x" });
   a.socket.emit("message", { to: b.id, message: limit });
   assert.deepEqual(await received, [limit]);
+});
+
+test("message limits slide per sender and typing recovers at 500ms", { timeout: 5000 }, async (t) => {
+  let time = 0;
+  const join = await setup(t, () => time);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const send = (from, to) => from.socket.emitWithAck("message", { to: to.id, message: "hi" });
+  let messages = 0;
+  let typing = 0;
+  b.socket.on("message", () => messages++);
+  b.socket.on("typing", () => typing++);
+  a.socket.emit("typing", b.id);
+  assert.equal(await send(a, b), "accepted");
+  time = 499;
+  a.socket.emit("typing", b.id);
+  for (let i = 0; i < 9; i++) assert.equal(await send(a, b), "accepted");
+  time = 500;
+  const processed = once(a.peer, "typing");
+  a.socket.emit("typing", b.id);
+  await processed;
+  time = 4999;
+  assert.equal(await send(a, b), "limited");
+  assert.equal(await send(b, a), "accepted");
+  time = 5000;
+  assert.equal(await send(a, b), "accepted");
+  assert.equal(await send(a, b), "limited");
+  const flushed = once(b.socket, "test-flush");
+  b.peer.emit("test-flush");
+  await flushed;
+  assert.equal(messages, 11);
+  assert.equal(typing, 2);
+});
+
+test("rapid Next ends the match immediately and resumes searching automatically", { timeout: 5000 }, async (t) => {
+  let time = 0;
+  const join = await setup(t, () => time);
+  const a = await join();
+  const b = await join();
+  const c = await join();
+  const d = await join();
+  await search(a);
+  await expectMatch(a, b);
+  await search(a, "text", b.id);
+  await expectMatch(a, c);
+  await search(d);
+  time = 1900;
+  const delayed = once(a.socket, "search-delay");
+  const ended = once(c.socket, "handle-next");
+  const matched = once(a.socket, "match_found");
+  await search(a, "text", c.id);
+  assert.deepEqual(await delayed, [100]);
+  await ended;
+  assert.deepEqual(await matched, [{ userId: d.id, isMaster: true }]);
 });
 
 test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {

@@ -6,7 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const socket_io_1 = require("socket.io");
 const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
-const initializeSocket = (server) => {
+const initializeSocket = (server, now = () => performance.now()) => {
     const onlineUsers = Object.create(null);
     const queues = { text: new queue_1.default(), video: new queue_1.default() };
     const partners = new Map();
@@ -21,7 +21,13 @@ const initializeSocket = (server) => {
         const userId = (0, uuid_1.v4)();
         onlineUsers[userId] = socket.id;
         socket.emit("user_id", userId);
+        const messages = [];
+        let typingAllowedAt = 0;
+        let nextAllowedAt = 0;
+        let pendingSearch;
         const leaveQueue = () => {
+            clearTimeout(pendingSearch);
+            pendingSearch = undefined;
             queues.text.remove(userId);
             queues.video.remove(userId);
         };
@@ -35,18 +41,9 @@ const initializeSocket = (server) => {
             previous.set(partner, userId);
             io.to(onlineUsers[partner]).emit("handle-next");
         };
-        socket.on("find_match", (data) => {
-            const mode = data?.mode;
-            if (mode !== "text" && mode !== "video")
-                return;
+        const search = (mode) => {
+            pendingSearch = undefined;
             const queue = queues[mode];
-            // Ignore duplicate searches and delayed Next events from an older match.
-            if (partners.has(userId) && partners.get(userId) !== data.receiverId)
-                return;
-            if (queue.find((id) => id === userId))
-                return;
-            endMatch();
-            leaveQueue();
             const match = queue.find((id) => previous.get(userId) !== id && previous.get(id) !== userId);
             if (!match) {
                 queue.enqueue(userId);
@@ -57,27 +54,78 @@ const initializeSocket = (server) => {
             partners.set(match, userId);
             socket.emit("match_found", { userId: match, isMaster: true });
             io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
+        };
+        socket.on("find_match", (data) => {
+            const mode = data?.mode;
+            if (mode !== "text" && mode !== "video")
+                return;
+            const partner = partners.get(userId);
+            if (partner && partner !== data.receiverId)
+                return;
+            if (pendingSearch || queues[mode].find((id) => id === userId))
+                return;
+            leaveQueue();
+            if (partner) {
+                // Always let people exit immediately. Only delay the next search.
+                endMatch();
+                const time = now();
+                const delay = Math.max(0, Math.ceil(nextAllowedAt - time));
+                nextAllowedAt = time + delay + 2000;
+                if (delay) {
+                    socket.emit("search-delay", delay);
+                    pendingSearch = setTimeout(() => search(mode), delay);
+                    return;
+                }
+            }
+            search(mode);
         });
-        socket.on("candidate", ({ from, to, candidate }) => {
-            const receiver = onlineUsers[to];
-            io.to(receiver).emit("candidate", { candidate, from, to });
+        const activePartner = (to) => {
+            const partner = partners.get(userId);
+            if (!partner || partner !== to)
+                return;
+            return io.sockets.sockets.get(onlineUsers[partner]);
+        };
+        socket.on("candidate", (data) => {
+            activePartner(data?.to)?.emit("candidate", {
+                candidate: data.candidate,
+                from: userId,
+                to: data.to,
+            });
         });
-        socket.on("offer", ({ from, to, offer }) => {
-            const receiver = onlineUsers[to];
-            io.to(receiver).emit("offer", { offer, from });
+        socket.on("offer", (data) => {
+            activePartner(data?.to)?.emit("offer", { offer: data.offer, from: userId });
         });
-        socket.on("answer", ({ to, answer }) => {
-            const receiver = onlineUsers[to];
-            io.to(receiver).emit("answer", { answer });
+        socket.on("answer", (data) => {
+            activePartner(data?.to)?.emit("answer", { answer: data.answer });
         });
-        socket.on("message", ({ message, to }) => {
-            const receiver = onlineUsers[to];
-            io.to(receiver).emit("message", message);
+        socket.on("message", (data, ack) => {
+            const reply = (status) => {
+                if (typeof ack === "function")
+                    ack(status);
+            };
+            const message = data?.message;
+            // Match HTML maxLength, which counts UTF-16 code units.
+            if (typeof message !== "string" || message.length > 2000 || !message.trim())
+                return reply("invalid");
+            const recipient = activePartner(data.to);
+            if (!recipient)
+                return reply("unmatched");
+            const time = now();
+            while (messages.length && messages[0] <= time - 5000)
+                messages.shift();
+            if (messages.length >= 10)
+                return reply("limited");
+            messages.push(time);
+            recipient.emit("message", message);
+            reply("accepted");
         });
         socket.on("typing", (to) => {
-            const receiver = onlineUsers[to];
-            if (receiver)
-                io.to(receiver).emit("typing");
+            const recipient = activePartner(to);
+            const time = now();
+            if (!recipient || time < typingAllowedAt)
+                return;
+            typingAllowedAt = time + 500;
+            recipient.emit("typing");
         });
         socket.on("assist-partner", () => {
             leaveQueue();

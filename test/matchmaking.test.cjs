@@ -85,6 +85,19 @@ test("only current partners can exchange chat and signaling events", { timeout: 
   assert.deepEqual(await relayEvents(b, a), []);
 });
 
+test("message length matches the browser limit and preserves Unicode", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const limit = "🙏".repeat(1000);
+  const received = once(b.socket, "message");
+  a.socket.emit("message", { to: b.id, message: limit + "x" });
+  a.socket.emit("message", { to: b.id, message: limit });
+  assert.deepEqual(await received, [limit]);
+});
+
 test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {
   const join = await setup(t);
   const a = await join();

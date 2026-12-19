@@ -78,9 +78,11 @@ const initializeSocket = (server) => {
             activePartner(data?.to)?.emit("answer", { answer: data.answer });
         });
         socket.on("message", (data) => {
-            if (typeof data?.message !== "string" || !data.message.trim())
+            const message = data?.message;
+            // Match HTML maxLength, which counts UTF-16 code units.
+            if (typeof message !== "string" || message.length > 2000 || !message.trim())
                 return;
-            activePartner(data.to)?.emit("message", data.message);
+            activePartner(data.to)?.emit("message", message);
         });
         socket.on("typing", (to) => {
             activePartner(to)?.emit("typing");

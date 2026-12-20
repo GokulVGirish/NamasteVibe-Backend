@@ -90,6 +90,10 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
     };
 
     socket.on("candidate", (data) => {
+      const ice = data?.candidate;
+      if (typeof ice?.candidate !== "string" || ice.candidate.length > 4096) return;
+      if (ice.sdpMid != null && typeof ice.sdpMid !== "string") return;
+      if (ice.sdpMLineIndex != null && (!Number.isInteger(ice.sdpMLineIndex) || ice.sdpMLineIndex < 0)) return;
       activePartner(data?.to)?.emit("candidate", {
         candidate: data.candidate,
         from: userId,
@@ -97,9 +101,11 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       });
     });
     socket.on("offer", (data) => {
+      if (!validDescription(data?.offer, "offer")) return;
       activePartner(data?.to)?.emit("offer", { offer: data.offer, from: userId });
     });
     socket.on("answer", (data) => {
+      if (!validDescription(data?.answer, "answer")) return;
       activePartner(data?.to)?.emit("answer", { answer: data.answer });
     });
     socket.on("message", (data, ack) => {
@@ -139,5 +145,11 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
   });
   return io;
 };
+
+function validDescription(value: unknown, type: "offer" | "answer") {
+  return !!value && typeof value === "object" && "type" in value && value.type === type &&
+    "sdp" in value && typeof value.sdp === "string" &&
+    value.sdp.length <= 65536 && value.sdp.trim().length > 0;
+}
 
 export default initializeSocket;

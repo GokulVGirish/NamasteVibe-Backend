@@ -47,9 +47,12 @@ async function relayEvents(sender, recipient) {
   sender.socket.emit("message", null);
   sender.socket.emit("message", { to, message: "  " });
   sender.socket.emit("message", { to, message: "hello" });
-  sender.socket.emit("offer", { to, from: "fake", offer: { type: "offer" } });
+  sender.socket.emit("offer", { to, offer: { type: "answer", sdp: "v=0" } });
+  sender.socket.emit("answer", { to, answer: { type: "answer", sdp: " " } });
+  sender.socket.emit("candidate", { to, candidate: { candidate: "ice", sdpMLineIndex: -1 } });
+  sender.socket.emit("offer", { to, from: "fake", offer: { type: "offer", sdp: "v=0" } });
   sender.socket.emit("candidate", { to, from: "fake", candidate: { candidate: "ice" } });
-  sender.socket.emit("answer", { to, answer: { type: "answer" } });
+  sender.socket.emit("answer", { to, answer: { type: "answer", sdp: "v=0" } });
   // Flush both directions in packet order without relying on sleeps.
   const processed = once(sender.peer, "typing");
   sender.socket.emit("typing", to);
@@ -72,9 +75,9 @@ test("only current partners can exchange chat and signaling events", { timeout: 
   assert.deepEqual(await relayEvents(a, other), []);
   assert.deepEqual(await relayEvents(a, b), [
     ["message", "hello"],
-    ["offer", { from: a.id, offer: { type: "offer" } }],
+    ["offer", { from: a.id, offer: { type: "offer", sdp: "v=0" } }],
     ["candidate", { from: a.id, to: b.id, candidate: { candidate: "ice" } }],
-    ["answer", { answer: { type: "answer" } }],
+    ["answer", { answer: { type: "answer", sdp: "v=0" } }],
     ["typing"],
   ]);
   const notified = once(b.socket, "handle-next");

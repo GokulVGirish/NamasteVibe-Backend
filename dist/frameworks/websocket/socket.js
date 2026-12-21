@@ -6,6 +6,16 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const socket_io_1 = require("socket.io");
 const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
+const node_crypto_1 = require("node:crypto");
+function relayFor(id) {
+    const secret = process.env.TURN_SHARED_SECRET;
+    const urls = process.env.TURN_URLS?.split(",").map(url => url.trim()).filter(Boolean);
+    if (!secret || !urls?.length || !urls.every(url => /^turns?:[^\s]+$/i.test(url)))
+        return {};
+    const username = `${Math.floor(Date.now() / 1000) + 3600}:${id}`;
+    const credential = (0, node_crypto_1.createHmac)("sha1", secret).update(username).digest("base64");
+    return { relay: { urls, username, credential } };
+}
 const initializeSocket = (server, now = () => performance.now()) => {
     const onlineUsers = Object.create(null);
     const queues = { text: new queue_1.default(), video: new queue_1.default() };
@@ -52,8 +62,9 @@ const initializeSocket = (server, now = () => performance.now()) => {
             queue.remove(match);
             partners.set(userId, match);
             partners.set(match, userId);
-            socket.emit("match_found", { userId: match, isMaster: true });
-            io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
+            const config = (id) => mode === "video" ? relayFor(id) : {};
+            socket.emit("match_found", { userId: match, isMaster: true, ...config(userId) });
+            io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false, ...config(match) });
         };
         socket.on("find_match", (data) => {
             const mode = data?.mode;

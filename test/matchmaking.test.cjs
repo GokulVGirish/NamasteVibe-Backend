@@ -5,6 +5,10 @@ const { once } = require("node:events");
 const { io: connect } = require("socket.io-client");
 const initializeSocket = require("../dist/frameworks/websocket/socket").default;
 
+// Keep tests independent of the relay configured on a developer's machine.
+delete process.env.TURN_URLS;
+delete process.env.TURN_SHARED_SECRET;
+
 async function setup(t, now) {
   const server = createServer();
   const io = initializeSocket(server, now);
@@ -183,6 +187,33 @@ test("Next keeps both former partners waiting for different users", { timeout: 5
   await search(b);
   await expectMatch(a, await join());
   await expectMatch(b, await join());
+});
+
+test("only video matches receive separate temporary TURN credentials", { timeout: 5000 }, async (t) => {
+  process.env.TURN_URLS = "turn:relay.example.org:3478, turns:relay.example.org:5349";
+  process.env.TURN_SHARED_SECRET = "test-only";
+  t.after(() => {
+    delete process.env.TURN_URLS;
+    delete process.env.TURN_SHARED_SECRET;
+  });
+  const join = await setup(t);
+  const text = await join();
+  await search(text);
+  await expectMatch(text, await join());
+  const a = await join();
+  const b = await join();
+  const events = [a, b].map(user => once(user.socket, "match_found"));
+  await search(a, "video");
+  await search(b, "video");
+  for (const [i, user] of [a, b].entries()) {
+    const [{ relay }] = await events[i];
+    assert.equal(relay.urls.length, 2);
+    const [expiry, id] = relay.username.split(":");
+    assert.equal(id, user.id);
+    assert.ok(Math.abs(Number(expiry) - Date.now() / 1000 - 3600) < 6);
+    assert.equal(relay.credential, require("node:crypto").createHmac("sha1", "test-only")
+      .update(relay.username).digest("base64"));
+  }
 });
 
 test("text and video searches match independently", { timeout: 5000 }, async (t) => {

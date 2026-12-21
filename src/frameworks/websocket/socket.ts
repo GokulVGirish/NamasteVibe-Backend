@@ -2,6 +2,16 @@ import { Server as SocketIoServer, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
+import { createHmac } from "node:crypto";
+
+function relayFor(id: string) {
+  const secret = process.env.TURN_SHARED_SECRET;
+  const urls = process.env.TURN_URLS?.split(",").map(url => url.trim()).filter(Boolean);
+  if (!secret || !urls?.length || !urls.every(url => /^turns?:[^\s]+$/i.test(url))) return {};
+  const username = `${Math.floor(Date.now() / 1000) + 3600}:${id}`;
+  const credential = createHmac("sha1", secret).update(username).digest("base64");
+  return { relay: { urls, username, credential } };
+}
 
 const initializeSocket = (server: HttpServer, now = () => performance.now()) => {
   const onlineUsers: Record<string, string> = Object.create(null);
@@ -57,8 +67,9 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       queue.remove(match);
       partners.set(userId, match);
       partners.set(match, userId);
-      socket.emit("match_found", { userId: match, isMaster: true });
-      io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
+      const config = (id: string) => mode === "video" ? relayFor(id) : {};
+      socket.emit("match_found", { userId: match, isMaster: true, ...config(userId) });
+      io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false, ...config(match) });
     };
 
     socket.on("find_match", (data) => {

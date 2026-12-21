@@ -18,6 +18,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
   const queues = { text: new Queue(), video: new Queue() };
   const partners = new Map<string, string>();
   const previous = new Map<string, string>();
+  const blocks = new Map<string, Set<string>>();
   const io = new SocketIoServer(server, {
     cors: {
       origin: process.env.ORIGIN,
@@ -28,6 +29,8 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
   io.on("connection", (socket: Socket) => {
     
     const userId = uuidv4();
+    const blocked = new Set<string>();
+    blocks.set(userId, blocked);
     onlineUsers[userId] = socket.id;
     socket.emit("user_id", userId);
 
@@ -58,7 +61,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       const queue = queues[mode];
 
       const match = queue.find(
-        (id) => previous.get(userId) !== id && previous.get(id) !== userId
+        (id) => !blocked.has(id) && previous.get(userId) !== id && previous.get(id) !== userId
       );
       if (!match) {
         queue.enqueue(userId);
@@ -72,7 +75,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false, ...config(match) });
     };
 
-    socket.on("find_match", (data) => {
+    socket.on("find_match", (data, ack) => {
       const mode: unknown = data?.mode;
       if (mode !== "text" && mode !== "video") return;
       const partner = partners.get(userId);
@@ -80,6 +83,11 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       if (pendingSearch || queues[mode].find((id) => id === userId)) return;
       leaveQueue();
       if (partner) {
+        if (data.block === true) {
+          blocked.add(partner);
+          blocks.get(partner)?.add(userId);
+          if (typeof ack === "function") ack("blocked");
+        }
         // Always let people exit immediately. Only delay the next search.
         endMatch();
         const time = now();
@@ -150,6 +158,8 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
     socket.on("disconnect", () => {
       endMatch();
       previous.delete(userId);
+      for (const id of blocked) blocks.get(id)?.delete(userId);
+      blocks.delete(userId);
       delete onlineUsers[userId];
       leaveQueue();
     });

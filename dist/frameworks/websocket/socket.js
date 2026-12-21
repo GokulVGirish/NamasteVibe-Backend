@@ -21,6 +21,7 @@ const initializeSocket = (server, now = () => performance.now()) => {
     const queues = { text: new queue_1.default(), video: new queue_1.default() };
     const partners = new Map();
     const previous = new Map();
+    const blocks = new Map();
     const io = new socket_io_1.Server(server, {
         cors: {
             origin: process.env.ORIGIN,
@@ -29,6 +30,8 @@ const initializeSocket = (server, now = () => performance.now()) => {
     });
     io.on("connection", (socket) => {
         const userId = (0, uuid_1.v4)();
+        const blocked = new Set();
+        blocks.set(userId, blocked);
         onlineUsers[userId] = socket.id;
         socket.emit("user_id", userId);
         const messages = [];
@@ -54,7 +57,7 @@ const initializeSocket = (server, now = () => performance.now()) => {
         const search = (mode) => {
             pendingSearch = undefined;
             const queue = queues[mode];
-            const match = queue.find((id) => previous.get(userId) !== id && previous.get(id) !== userId);
+            const match = queue.find((id) => !blocked.has(id) && previous.get(userId) !== id && previous.get(id) !== userId);
             if (!match) {
                 queue.enqueue(userId);
                 return;
@@ -66,7 +69,7 @@ const initializeSocket = (server, now = () => performance.now()) => {
             socket.emit("match_found", { userId: match, isMaster: true, ...config(userId) });
             io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false, ...config(match) });
         };
-        socket.on("find_match", (data) => {
+        socket.on("find_match", (data, ack) => {
             const mode = data?.mode;
             if (mode !== "text" && mode !== "video")
                 return;
@@ -77,6 +80,12 @@ const initializeSocket = (server, now = () => performance.now()) => {
                 return;
             leaveQueue();
             if (partner) {
+                if (data.block === true) {
+                    blocked.add(partner);
+                    blocks.get(partner)?.add(userId);
+                    if (typeof ack === "function")
+                        ack("blocked");
+                }
                 // Always let people exit immediately. Only delay the next search.
                 endMatch();
                 const time = now();
@@ -156,6 +165,9 @@ const initializeSocket = (server, now = () => performance.now()) => {
         socket.on("disconnect", () => {
             endMatch();
             previous.delete(userId);
+            for (const id of blocked)
+                blocks.get(id)?.delete(userId);
+            blocks.delete(userId);
             delete onlineUsers[userId];
             leaveQueue();
         });

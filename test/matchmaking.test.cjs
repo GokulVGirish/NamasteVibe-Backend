@@ -161,6 +161,31 @@ test("rapid Next ends the match immediately and resumes searching automatically"
   assert.deepEqual(await matched, [{ userId: d.id, isMaster: true }]);
 });
 
+test("blocks survive intervening matches and switching to video", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const ended = once(b.socket, "handle-next");
+  assert.equal(await a.socket.emitWithAck("find_match", {
+    mode: "text", receiverId: b.id, block: true,
+  }), "blocked");
+  await ended;
+  for (const user of [a, b]) {
+    if (user === b) await search(b);
+    const temporary = await join();
+    await expectMatch(user, temporary);
+    const left = once(user.socket, "handle-next");
+    temporary.socket.disconnect();
+    await left;
+  }
+  await search(b, "video");
+  await search(a, "video");
+  await expectMatch(b, await join(), "video");
+  await expectMatch(a, await join(), "video");
+});
+
 test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {
   const join = await setup(t);
   const a = await join();

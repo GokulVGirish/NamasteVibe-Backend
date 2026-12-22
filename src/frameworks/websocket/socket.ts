@@ -2,6 +2,7 @@ import { Server as SocketIoServer, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
+import { reasons, saveReport } from "./reports";
 import { createHmac } from "node:crypto";
 
 function relayFor(id: string) {
@@ -13,7 +14,7 @@ function relayFor(id: string) {
   return { relay: { urls, username, credential } };
 }
 
-const initializeSocket = (server: HttpServer, now = () => performance.now()) => {
+const initializeSocket = (server: HttpServer, now = () => performance.now(), storeReport = saveReport) => {
   const onlineUsers: Record<string, string> = Object.create(null);
   const queues = { text: new Queue(), video: new Queue() };
   const partners = new Map<string, string>();
@@ -30,6 +31,24 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
     
     const userId = uuidv4();
     const blocked = new Set<string>();
+    let reportAllowedAt = 0;
+    const reported = new Set<string>();
+    socket.on("report", async (data, ack) => {
+      if (typeof ack !== "function") return;
+      const subject = partners.get(userId);
+      if (!subject || subject !== data?.to || !reasons.includes(data?.reason)) return ack("invalid");
+      if (reported.has(subject)) return ack("duplicate");
+      if (now() < reportAllowedAt || reported.size >= 100) return ack("limited");
+      reportAllowedAt = now() + 10000;
+      reported.add(subject);
+      try {
+        await storeReport({ reporter: userId, subject, reason: data.reason, createdAt: new Date() });
+      } catch {
+        reported.delete(subject);
+        return ack("unavailable");
+      }
+      ack("saved");
+    });
     blocks.set(userId, blocked);
     onlineUsers[userId] = socket.id;
     socket.emit("user_id", userId);

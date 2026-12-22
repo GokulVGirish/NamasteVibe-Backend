@@ -9,9 +9,9 @@ const initializeSocket = require("../dist/frameworks/websocket/socket").default;
 delete process.env.TURN_URLS;
 delete process.env.TURN_SHARED_SECRET;
 
-async function setup(t, now) {
+async function setup(t, now, storeReport) {
   const server = createServer();
-  const io = initializeSocket(server, now);
+  const io = initializeSocket(server, now, storeReport);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => io.close());
@@ -27,6 +27,36 @@ async function setup(t, now) {
     return { socket, id, peer };
   };
 }
+
+test("reports require a current match and store only approved fields once", { timeout: 5000 }, async (t) => {
+  const records = [];
+  const join = await setup(t, undefined, async record => records.push(record));
+  const a = await join();
+  const b = await join();
+  const report = (reason, to = b.id) => a.socket.emitWithAck("report", { to, reason, reporter: "fake", message: "private" });
+  assert.equal(await report("spam"), "invalid");
+  await search(a);
+  await expectMatch(a, b);
+  assert.equal(await report("spam", a.id), "invalid");
+  assert.equal(await report("unknown"), "invalid");
+  assert.equal(await report("spam"), "saved");
+  assert.equal(await report("spam"), "duplicate");
+  assert.deepEqual(records, [{ reporter: a.id, subject: b.id, reason: "spam", createdAt: records[0].createdAt }]);
+});
+
+test("failed report writes allow retry after cooldown", { timeout: 5000 }, async (t) => {
+  let time = 0;
+  const join = await setup(t, () => time, async () => { if (!time) throw Error(); });
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const report = () => a.socket.emitWithAck("report", { to: b.id, reason: "spam" });
+  assert.equal(await report(), "unavailable");
+  assert.equal(await report(), "limited");
+  time = 10000;
+  assert.equal(await report(), "saved");
+});
 
 async function search(user, mode = "text", receiverId) {
   // Wait for server processing before sending events from a different client.

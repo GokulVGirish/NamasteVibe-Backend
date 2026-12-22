@@ -6,6 +6,7 @@ Object.defineProperty(exports, "__esModule", { value: true });
 const socket_io_1 = require("socket.io");
 const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
+const reports_1 = require("./reports");
 const node_crypto_1 = require("node:crypto");
 function relayFor(id) {
     const secret = process.env.TURN_SHARED_SECRET;
@@ -16,7 +17,7 @@ function relayFor(id) {
     const credential = (0, node_crypto_1.createHmac)("sha1", secret).update(username).digest("base64");
     return { relay: { urls, username, credential } };
 }
-const initializeSocket = (server, now = () => performance.now()) => {
+const initializeSocket = (server, now = () => performance.now(), storeReport = reports_1.saveReport) => {
     const onlineUsers = Object.create(null);
     const queues = { text: new queue_1.default(), video: new queue_1.default() };
     const partners = new Map();
@@ -31,6 +32,29 @@ const initializeSocket = (server, now = () => performance.now()) => {
     io.on("connection", (socket) => {
         const userId = (0, uuid_1.v4)();
         const blocked = new Set();
+        let reportAllowedAt = 0;
+        const reported = new Set();
+        socket.on("report", async (data, ack) => {
+            if (typeof ack !== "function")
+                return;
+            const subject = partners.get(userId);
+            if (!subject || subject !== data?.to || !reports_1.reasons.includes(data?.reason))
+                return ack("invalid");
+            if (reported.has(subject))
+                return ack("duplicate");
+            if (now() < reportAllowedAt || reported.size >= 100)
+                return ack("limited");
+            reportAllowedAt = now() + 10000;
+            reported.add(subject);
+            try {
+                await storeReport({ reporter: userId, subject, reason: data.reason, createdAt: new Date() });
+            }
+            catch {
+                reported.delete(subject);
+                return ack("unavailable");
+            }
+            ack("saved");
+        });
         blocks.set(userId, blocked);
         onlineUsers[userId] = socket.id;
         socket.emit("user_id", userId);

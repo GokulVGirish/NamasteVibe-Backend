@@ -12,10 +12,37 @@ test("pending reports exclude reporter IDs and limit results", async () => {
       return this;
     },
     sort(order) { assert.equal(order.createdAt, 1); return this; },
-    limit(count) { assert.equal(count, 25); return this; },
+    limit(count) { assert.equal(count, 26); return this; },
     toArray() { return [{ _id: id, reason: "spam" }]; },
   };
-  assert.deepEqual(await review(collection, ["list"]), [{ id: id.toHexString(), reason: "spam" }]);
+  assert.deepEqual(await review(collection, ["list"]), { reports: [{ id: id.toHexString(), reason: "spam" }], next: null });
+});
+
+test("pagination resumes after the last displayed ID even if that report was reviewed", async () => {
+  const createdAt = new Date();
+  const rows = Array.from({ length: 26 }, () => ({ _id: new ObjectId(), createdAt }));
+  const collection = {
+    find(filter) {
+      assert.deepEqual(filter.reviewedAt, { $exists: false });
+      if (filter.$or) {
+        assert.deepEqual(filter.$or, [
+          { createdAt: { $gt: createdAt } },
+          { createdAt, _id: { $gt: rows[24]._id } },
+        ]);
+      }
+      this.rows = filter.$or ? rows.slice(25) : rows;
+      return this;
+    },
+    sort(order) { assert.deepEqual(order, { createdAt: 1, _id: 1 }); return this; },
+    limit() { return this; },
+    toArray() { return this.rows; },
+  };
+  const first = await review(collection, ["list"]);
+  assert.equal(first.reports.length, 25);
+  const second = await review(collection, ["list", first.next]);
+  assert.equal(second.reports[0].id, rows[25]._id.toHexString());
+  assert.equal(second.next, null);
+  await assert.rejects(review(collection, ["list", "invalid"]), /Use list/);
 });
 
 test("only pending reports can be resolved or dismissed", async () => {

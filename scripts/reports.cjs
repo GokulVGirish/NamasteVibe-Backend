@@ -2,15 +2,26 @@ const { MongoClient, ObjectId } = require("mongodb");
 
 // Existing reports have no status until a moderator reviews them.
 const pending = { reviewedAt: { $exists: false } };
-const usage = "Use list [cursor], resolve <id> or dismiss <id>";
+const usage = "Use list [cursor], child-safety [cursor], related <report-id> [cursor], resolve <id> or dismiss <id>";
 const pageSize = 25;
 
 async function review(collection, args) {
   const [action, id] = args;
-  if (action === "list" && args.length <= 2) {
+  if (["list", "child-safety", "related"].includes(action)) {
+    const offset = action === "related" ? 2 : 1;
+    if (args.length < offset || args.length > offset + 1) throw new Error(usage);
     const filter = { ...pending };
-    if (args.length === 2) {
-      const cursor = /^(\d{1,15})-([a-f0-9]{24})$/i.exec(id);
+    if (action === "child-safety") filter.reason = "child-safety";
+    if (action === "related") {
+      if (!/^[a-f0-9]{24}$/i.test(id)) throw new Error(usage);
+      const anchor = await collection.findOne(
+        { _id: new ObjectId(id) }, { projection: { subject: 1 } }
+      );
+      if (typeof anchor?.subject !== "string" || !anchor.subject) throw new Error("Report unavailable");
+      filter.subject = anchor.subject;
+    }
+    if (args.length > offset) {
+      const cursor = /^(\d{1,15})-([a-f0-9]{24})$/i.exec(args[offset]);
       if (!cursor) throw new Error(usage);
       const createdAt = new Date(Number(cursor[1]));
       filter.$or = [
@@ -50,11 +61,13 @@ async function main() {
   }
   const client = new MongoClient(uri, { serverSelectionTimeoutMS: 5000 });
   try {
-    const result = await review(client.db().collection("reports"), process.argv.slice(2));
+    const args = process.argv.slice(2);
+    const result = await review(client.db().collection("reports"), args);
     if (typeof result === "string") console.log("Report", result);
     else {
       console.table(result.reports);
-      if (result.next) console.log("Next page: npm run reports -- list", result.next);
+      const command = args[0] === "related" ? args.slice(0, 2) : [args[0]];
+      if (result.next) console.log("Next page: npm run reports --", ...command, result.next);
     }
   } finally {
     await client.close();
@@ -63,7 +76,7 @@ async function main() {
 
 if (require.main === module) {
   main().catch((error) => {
-    const safe = [usage, "Write unconfirmed", "Missing or already reviewed"];
+    const safe = [usage, "Report unavailable", "Write unconfirmed", "Missing or already reviewed"];
     console.error(safe.includes(error.message) ? error.message : "Check moderator database access.");
     process.exitCode = 1;
   });

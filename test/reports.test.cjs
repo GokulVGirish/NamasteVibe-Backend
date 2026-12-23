@@ -3,6 +3,32 @@ const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
 const review = require("../scripts/reports.cjs");
 
+test("focused queues retain pending and subject filters across pages", async () => {
+  const id = new ObjectId();
+  const filters = [];
+  const collection = {
+    async findOne(query, options) {
+      assert.deepEqual(query, { _id: id });
+      assert.deepEqual(options.projection, { subject: 1 });
+      return { subject: "session-a" };
+    },
+    find(filter) { filters.push(filter); return this; },
+    sort() { return this; },
+    limit() { return this; },
+    toArray() { return []; },
+  };
+  await review(collection, ["child-safety"]);
+  await review(collection, ["related", id.toHexString(), "123-" + id.toHexString()]);
+  assert.deepEqual(filters[0], { reviewedAt: { $exists: false }, reason: "child-safety" });
+  assert.equal(filters[1].subject, "session-a");
+  assert.deepEqual(filters[1].reviewedAt, { $exists: false });
+  assert.equal(filters[1].$or.length, 2);
+  await assert.rejects(review(collection, ["related", "bad"]), /Use list/);
+  collection.findOne = async () => null;
+  await assert.rejects(review(collection, ["related", id.toHexString()]), /Report unavailable/);
+  assert.equal(filters.length, 2);
+});
+
 test("pending reports exclude reporter IDs and limit results", async () => {
   const id = new ObjectId();
   const collection = {

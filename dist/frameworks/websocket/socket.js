@@ -8,6 +8,33 @@ const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
 const reports_1 = require("./reports");
 const node_crypto_1 = require("node:crypto");
+function guestIdentity() {
+    const production = process.env.NODE_ENV === "production";
+    const secret = process.env.GUEST_SESSION_SECRET;
+    if ((production || secret !== undefined) && (!secret || secret.length < 32)) {
+        throw new Error("Set GUEST_SESSION_SECRET to at least 32 random characters");
+    }
+    const key = secret ?? (0, node_crypto_1.randomBytes)(32);
+    const name = production ? "__Host-nv_guest" : "nv_guest_dev";
+    const lifetime = 30 * 24 * 60 * 60;
+    const sign = (value) => (0, node_crypto_1.createHmac)("sha256", key).update(value).digest("base64url");
+    return (cookies = "") => {
+        const token = cookies.split(";").map(part => part.trim())
+            .find(part => part.startsWith(name + "="))?.slice(name.length + 1);
+        const now = Math.floor(Date.now() / 1000);
+        if (token && /^[a-f0-9]{32}\.\d{10}\.[\w-]{43}$/.test(token)) {
+            const [id, expiry, signature] = token.split(".");
+            const expected = sign(id + "." + expiry);
+            if (Number(expiry) > now && (0, node_crypto_1.timingSafeEqual)(Buffer.from(signature), Buffer.from(expected))) {
+                return { id };
+            }
+        }
+        const id = (0, node_crypto_1.randomBytes)(16).toString("hex");
+        const value = id + "." + (now + lifetime);
+        const cookie = `${name}=${value}.${sign(value)}; Max-Age=${lifetime}; Path=/; HttpOnly; SameSite=Lax`;
+        return { id, cookie: production ? cookie + "; Secure" : cookie };
+    };
+}
 function relayFor(id) {
     const secret = process.env.TURN_SHARED_SECRET;
     const urls = process.env.TURN_URLS?.split(",").map(url => url.trim()).filter(Boolean);
@@ -26,10 +53,20 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
     const io = new socket_io_1.Server(server, {
         cors: {
             origin: process.env.ORIGIN,
+            credentials: true,
             methods: ["GET", "POST"],
         },
     });
+    const identify = guestIdentity();
+    const guests = new WeakMap();
+    io.engine.on("initial_headers", (headers, request) => {
+        const guest = identify(request.headers.cookie);
+        guests.set(request, guest.id);
+        if (guest.cookie)
+            headers["set-cookie"] = guest.cookie;
+    });
     io.on("connection", (socket) => {
+        socket.data.guestId = guests.get(socket.request);
         const userId = (0, uuid_1.v4)();
         const blocked = new Set();
         let reportAllowedAt = 0;

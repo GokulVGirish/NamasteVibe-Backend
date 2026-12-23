@@ -16,17 +16,38 @@ async function setup(t, now, storeReport) {
   await once(server, "listening");
   t.after(() => io.close());
 
-  return async () => {
+  return async (cookie, transport = "websocket") => {
+    let issued;
+    io.engine.once("initial_headers", headers => { issued = headers["set-cookie"]; });
     const socket = connect(`http://127.0.0.1:${server.address().port}`, {
-      transports: ["websocket"],
+      transports: [transport],
+      extraHeaders: cookie ? { Cookie: cookie } : {},
       reconnection: false,
     });
     t.after(() => socket.disconnect());
     const [id] = await once(socket, "user_id");
     const peer = io.sockets.sockets.get(socket.id);
-    return { socket, id, peer };
+    return { socket, id, peer, issued };
   };
 }
+
+test("signed guest cookies survive reconnects without reusing public IDs", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const first = await join(undefined, "polling");
+  assert.match(first.issued, /HttpOnly; SameSite=Lax/);
+  const cookie = first.issued.split(";")[0];
+  const guest = first.peer.data.guestId;
+  assert.match(guest, /^[a-f0-9]{32}$/);
+  assert.notEqual(first.id, guest);
+  first.socket.disconnect();
+  const second = await join(cookie);
+  assert.equal(second.peer.data.guestId, guest);
+  assert.equal(second.issued, undefined);
+  assert.notEqual(second.id, first.id);
+  const changed = await join(cookie.slice(0, -1) + (cookie.endsWith("A") ? "B" : "A"));
+  assert.notEqual(changed.peer.data.guestId, guest);
+  assert.ok(changed.issued);
+});
 
 test("reports require a current match and store only approved fields once", { timeout: 5000 }, async (t) => {
   const records = [];

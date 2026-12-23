@@ -8,16 +8,17 @@ const uuid_1 = require("uuid");
 const queue_1 = __importDefault(require("./queue"));
 const reports_1 = require("./reports");
 const node_crypto_1 = require("node:crypto");
+const node_crypto_2 = require("node:crypto");
 function guestIdentity() {
     const production = process.env.NODE_ENV === "production";
     const secret = process.env.GUEST_SESSION_SECRET;
     if ((production || secret !== undefined) && (!secret || secret.length < 32)) {
         throw new Error("Set GUEST_SESSION_SECRET to at least 32 random characters");
     }
-    const key = secret ?? (0, node_crypto_1.randomBytes)(32);
+    const key = secret ?? (0, node_crypto_2.randomBytes)(32);
     const name = production ? "__Host-nv_guest" : "nv_guest_dev";
     const lifetime = 30 * 24 * 60 * 60;
-    const sign = (value) => (0, node_crypto_1.createHmac)("sha256", key).update(value).digest("base64url");
+    const sign = (value) => (0, node_crypto_2.createHmac)("sha256", key).update(value).digest("base64url");
     return (cookies = "") => {
         const token = cookies.split(";").map(part => part.trim())
             .find(part => part.startsWith(name + "="))?.slice(name.length + 1);
@@ -25,11 +26,11 @@ function guestIdentity() {
         if (token && /^[a-f0-9]{32}\.\d{10}\.[\w-]{43}$/.test(token)) {
             const [id, expiry, signature] = token.split(".");
             const expected = sign(id + "." + expiry);
-            if (Number(expiry) > now && (0, node_crypto_1.timingSafeEqual)(Buffer.from(signature), Buffer.from(expected))) {
+            if (Number(expiry) > now && (0, node_crypto_2.timingSafeEqual)(Buffer.from(signature), Buffer.from(expected))) {
                 return { id };
             }
         }
-        const id = (0, node_crypto_1.randomBytes)(16).toString("hex");
+        const id = (0, node_crypto_2.randomBytes)(16).toString("hex");
         const value = id + "." + (now + lifetime);
         const cookie = `${name}=${value}.${sign(value)}; Max-Age=${lifetime}; Path=/; HttpOnly; SameSite=Lax`;
         return { id, cookie: production ? cookie + "; Secure" : cookie };
@@ -41,10 +42,11 @@ function relayFor(id) {
     if (!secret || !urls?.length || !urls.every(url => /^turns?:[^\s]+$/i.test(url)))
         return {};
     const username = `${Math.floor(Date.now() / 1000) + 3600}:${id}`;
-    const credential = (0, node_crypto_1.createHmac)("sha1", secret).update(username).digest("base64");
+    const credential = (0, node_crypto_2.createHmac)("sha1", secret).update(username).digest("base64");
     return { relay: { urls, username, credential } };
 }
-const initializeSocket = (server, now = () => performance.now(), storeReport = reports_1.saveReport) => {
+const moderationKey = (id) => (0, node_crypto_1.createHash)("sha256").update("moderation:" + id).digest("hex");
+const initializeSocket = (server, now = () => performance.now(), storeReport = reports_1.saveReport, checkSuspensions = reports_1.suspendedGuests, reviewInterval = 30000) => {
     const onlineUsers = Object.create(null);
     const queues = { text: new queue_1.default(), video: new queue_1.default() };
     const partners = new Map();
@@ -78,6 +80,46 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
         if (guest.cookie)
             headers["set-cookie"] = guest.cookie;
     });
+    io.use(async (socket, next) => {
+        const guest = guests.get(socket.request);
+        if (!guest)
+            return next(new Error("moderation-unavailable"));
+        const key = moderationKey(guest);
+        socket.data.moderationKey = key;
+        try {
+            const suspended = await checkSuspensions([key]);
+            if (suspended.includes(key))
+                return next(new Error("guest-suspended"));
+        }
+        catch {
+            return next(new Error("moderation-unavailable"));
+        }
+        next();
+    });
+    let checking = false;
+    const timer = setInterval(async () => {
+        if (checking || !io.sockets.sockets.size)
+            return;
+        checking = true;
+        try {
+            const active = Array.from(io.sockets.sockets.values());
+            const suspended = new Set(await checkSuspensions(active.map(s => s.data.moderationKey)));
+            for (const peer of active) {
+                if (peer.connected && suspended.has(peer.data.moderationKey)) {
+                    peer.emit("guest-suspended");
+                    peer.disconnect(true);
+                }
+            }
+        }
+        catch {
+            console.warn("Could not refresh guest suspensions");
+        }
+        finally {
+            checking = false;
+        }
+    }, reviewInterval);
+    timer.unref();
+    server.once("close", () => clearInterval(timer));
     io.on("connection", (socket) => {
         const guestId = guests.get(socket.request);
         if (!guestId)
@@ -101,7 +143,11 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
             reportAllowedAt = now() + 10000;
             reported.add(subject);
             try {
-                await storeReport({ reporter: userId, subject, reason: data.reason, createdAt: new Date() });
+                const target = guestIds.get(subject);
+                if (!target)
+                    throw new Error("Partner unavailable");
+                await storeReport({ reporter: userId, subject, subjectKey: moderationKey(target),
+                    reason: data.reason, createdAt: new Date() });
             }
             catch {
                 reported.delete(subject);

@@ -2,7 +2,7 @@ const { MongoClient, ObjectId } = require("mongodb");
 
 // Existing reports have no status until a moderator reviews them.
 const pending = { reviewedAt: { $exists: false } };
-const usage = "Use list [cursor], child-safety [cursor], related <report-id> [cursor], resolve <id> or dismiss <id>";
+const usage = "Use list [cursor], child-safety [cursor], related <report-id> [cursor], resolve <id>, dismiss <id> or suspend24h <id>";
 const pageSize = 25;
 
 async function review(collection, args) {
@@ -37,17 +37,24 @@ async function review(collection, args) {
     const next = rows.length > pageSize ? `${last.createdAt.getTime()}-${last.id}` : null;
     return { reports, next };
   }
-  if (args.length !== 2 || !["resolve", "dismiss"].includes(action) ||
+  if (args.length !== 2 || !["resolve", "dismiss", "suspend24h"].includes(action) ||
       !/^[a-f0-9]{24}$/i.test(id)) {
     throw new Error(usage);
   }
-  const status = action === "resolve" ? "resolved" : "dismissed";
+  const suspend = action === "suspend24h";
+  const status = suspend ? "suspended" : action === "resolve" ? "resolved" : "dismissed";
+  const filter = { _id: new ObjectId(id), ...pending };
+  const fields = { status };
+  if (suspend) {
+    filter.subjectKey = /^[a-f0-9]{64}$/;
+    fields.suspendedUntil = new Date(Date.now() + 86400000);
+  }
   const result = await collection.updateOne(
-    { _id: new ObjectId(id), ...pending },
-    { $set: { status }, $currentDate: { reviewedAt: true } }
+    filter,
+    { $set: fields, $currentDate: { reviewedAt: true } }
   );
   if (!result.acknowledged) throw new Error("Write unconfirmed");
-  if (!result.matchedCount) throw new Error("Missing or already reviewed");
+  if (!result.matchedCount) throw new Error(suspend ? "Report unavailable" : "Missing or already reviewed");
   return status;
 }
 

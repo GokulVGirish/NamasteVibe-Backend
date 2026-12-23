@@ -3,6 +3,25 @@ const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
 const review = require("../scripts/reports.cjs");
 
+test("24-hour suspension requires a pending report with a guest key", async () => {
+  const start = Date.now();
+  const id = new ObjectId();
+  const collection = {
+    async updateOne(filter, update) {
+      assert.deepEqual(filter._id, id);
+      assert.deepEqual(filter.reviewedAt, { $exists: false });
+      assert.match("a".repeat(64), filter.subjectKey);
+      assert.equal(update.$set.status, "suspended");
+      const expiry = update.$set.suspendedUntil.getTime();
+      assert.ok(expiry >= start + 86400000 && expiry <= Date.now() + 86400000);
+      return { acknowledged: true, matchedCount: 1 };
+    },
+  };
+  assert.equal(await review(collection, ["suspend24h", id.toHexString()]), "suspended");
+  collection.updateOne = async () => ({ acknowledged: true, matchedCount: 0 });
+  await assert.rejects(review(collection, ["suspend24h", id.toHexString()]), /unavailable/);
+});
+
 test("focused queues retain pending and subject filters across pages", async () => {
   const id = new ObjectId();
   const filters = [];

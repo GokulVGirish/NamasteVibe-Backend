@@ -5,16 +5,28 @@ export const reasons = ["spam", "harassment", "sexual-content", "child-safety", 
 type Report = {
   reporter: string;
   subject: string;
+  subjectKey: string;
   reason: typeof reasons[number];
   createdAt: Date;
 };
 
 let client: MongoClient | undefined;
 
-export async function saveReport(report: Report) {
+function reports() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error("Report storage unavailable");
   client ??= new MongoClient(uri, { serverSelectionTimeoutMS: 3000 });
-  const result = await client.db().collection<Report>("reports").insertOne(report);
+  return client.db().collection<Report & { suspendedUntil?: Date }>("reports");
+}
+
+export async function suspendedGuests(keys: string[]): Promise<string[]> {
+  if (!process.env.MONGODB_URI && process.env.NODE_ENV !== "production") return [];
+  return reports().distinct("subjectKey", {
+    subjectKey: { $in: keys }, suspendedUntil: { $gt: new Date() },
+  }, { maxTimeMS: 3000 });
+}
+
+export async function saveReport(report: Report) {
+  const result = await reports().insertOne(report);
   if (!result.acknowledged) throw new Error("Unconfirmed report");
 }

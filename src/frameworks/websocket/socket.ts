@@ -2,7 +2,8 @@ import { Server as SocketIoServer, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
-import { reasons, saveReport } from "./reports";
+import { reasons, saveReport, suspendedGuests } from "./reports";
+import { createHash } from "node:crypto";
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 
@@ -44,7 +45,10 @@ function relayFor(id: string) {
   return { relay: { urls, username, credential } };
 }
 
-const initializeSocket = (server: HttpServer, now = () => performance.now(), storeReport = saveReport) => {
+const moderationKey = (id: string) => createHash("sha256").update("moderation:" + id).digest("hex");
+
+const initializeSocket = (server: HttpServer, now = () => performance.now(), storeReport = saveReport,
+  checkSuspensions = suspendedGuests, reviewInterval = 30000) => {
   const onlineUsers: Record<string, string> = Object.create(null);
   const queues = { text: new Queue(), video: new Queue() };
   const partners = new Map<string, string>();
@@ -78,6 +82,42 @@ const initializeSocket = (server: HttpServer, now = () => performance.now(), sto
     if (guest.cookie) headers["set-cookie"] = guest.cookie;
   });
 
+  io.use(async (socket, next) => {
+    const guest = guests.get(socket.request);
+    if (!guest) return next(new Error("moderation-unavailable"));
+    const key = moderationKey(guest);
+    socket.data.moderationKey = key;
+    try {
+      const suspended = await checkSuspensions([key]);
+      if (suspended.includes(key)) return next(new Error("guest-suspended"));
+    } catch {
+      return next(new Error("moderation-unavailable"));
+    }
+    next();
+  });
+
+  let checking = false;
+  const timer = setInterval(async () => {
+    if (checking || !io.sockets.sockets.size) return;
+    checking = true;
+    try {
+      const active = Array.from(io.sockets.sockets.values());
+      const suspended = new Set(await checkSuspensions(active.map(s => s.data.moderationKey)));
+      for (const peer of active) {
+        if (peer.connected && suspended.has(peer.data.moderationKey)) {
+          peer.emit("guest-suspended");
+          peer.disconnect(true);
+        }
+      }
+    } catch {
+      console.warn("Could not refresh guest suspensions");
+    } finally {
+      checking = false;
+    }
+  }, reviewInterval);
+  timer.unref();
+  server.once("close", () => clearInterval(timer));
+
   io.on("connection", (socket: Socket) => {
     const guestId = guests.get(socket.request);
     if (!guestId) return socket.disconnect(true);
@@ -97,7 +137,10 @@ const initializeSocket = (server: HttpServer, now = () => performance.now(), sto
       reportAllowedAt = now() + 10000;
       reported.add(subject);
       try {
-        await storeReport({ reporter: userId, subject, reason: data.reason, createdAt: new Date() });
+        const target = guestIds.get(subject);
+        if (!target) throw new Error("Partner unavailable");
+        await storeReport({ reporter: userId, subject, subjectKey: moderationKey(target),
+          reason: data.reason, createdAt: new Date() });
       } catch {
         reported.delete(subject);
         return ack("unavailable");

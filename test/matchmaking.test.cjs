@@ -9,9 +9,9 @@ const initializeSocket = require("../dist/frameworks/websocket/socket").default;
 delete process.env.TURN_URLS;
 delete process.env.TURN_SHARED_SECRET;
 
-async function setup(t, now, storeReport) {
+async function setup(t, now, storeReport, check = async () => [], interval) {
   const server = createServer();
-  const io = initializeSocket(server, now, storeReport);
+  const io = initializeSocket(server, now, storeReport, check, interval);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => io.close());
@@ -25,7 +25,10 @@ async function setup(t, now, storeReport) {
       reconnection: false,
     });
     t.after(() => socket.disconnect());
-    const [id] = await once(socket, "user_id");
+    const id = await new Promise((resolve, reject) => {
+      socket.once("connect_error", reject);
+      socket.once("user_id", resolve);
+    });
     const peer = io.sockets.sockets.get(socket.id);
     return { socket, id, peer, issued };
   };
@@ -62,7 +65,29 @@ test("reports require a current match and store only approved fields once", { ti
   assert.equal(await report("unknown"), "invalid");
   assert.equal(await report("spam"), "saved");
   assert.equal(await report("spam"), "duplicate");
-  assert.deepEqual(records, [{ reporter: a.id, subject: b.id, reason: "spam", createdAt: records[0].createdAt }]);
+  assert.deepEqual(records, [{ reporter: a.id, subject: b.id, subjectKey: b.peer.data.moderationKey, reason: "spam", createdAt: records[0].createdAt }]);
+});
+
+test("suspension disconnects active guests and denies reconnects until lifted", { timeout: 5000 }, async t => {
+  const suspended = new Set();
+  const join = await setup(t, undefined, undefined, async keys => keys.filter(k => suspended.has(k)), 30);
+  const a = await join();
+  const cookie = a.issued.split(";")[0];
+  const notice = once(a.socket, "guest-suspended");
+  const ended = once(a.socket, "disconnect");
+  suspended.add(a.peer.data.moderationKey);
+  await notice;
+  await ended;
+  await assert.rejects(join(cookie), /guest-suspended/);
+  await join();
+  suspended.clear();
+  const returning = await join(cookie);
+  assert.equal(returning.peer.data.guestId, a.peer.data.guestId);
+});
+
+test("failed moderation checks deny new connections", { timeout: 5000 }, async t => {
+  const join = await setup(t, undefined, undefined, async () => { throw Error(); });
+  await assert.rejects(join(), /moderation-unavailable/);
 });
 
 test("failed report writes allow retry after cooldown", { timeout: 5000 }, async (t) => {

@@ -50,6 +50,19 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
     const partners = new Map();
     const previous = new Map();
     const blocks = new Map();
+    const guestIds = new Map();
+    const guestBlocks = new Map();
+    const blockLifetime = 30 * 24 * 60 * 60 * 1000;
+    const pairKey = (a, b) => a < b ? a + ":" + b : b + ":" + a;
+    const pruneBlocks = () => {
+        const time = now();
+        // Entries are inserted in expiry order because all have the same lifetime.
+        for (const [key, expiry] of guestBlocks) {
+            if (expiry > time)
+                break;
+            guestBlocks.delete(key);
+        }
+    };
     const io = new socket_io_1.Server(server, {
         cors: {
             origin: process.env.ORIGIN,
@@ -66,8 +79,12 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
             headers["set-cookie"] = guest.cookie;
     });
     io.on("connection", (socket) => {
-        socket.data.guestId = guests.get(socket.request);
+        const guestId = guests.get(socket.request);
+        if (!guestId)
+            return socket.disconnect(true);
+        socket.data.guestId = guestId;
         const userId = (0, uuid_1.v4)();
+        guestIds.set(userId, guestId);
         const blocked = new Set();
         let reportAllowedAt = 0;
         const reported = new Set();
@@ -118,7 +135,12 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
         const search = (mode) => {
             pendingSearch = undefined;
             const queue = queues[mode];
-            const match = queue.find((id) => !blocked.has(id) && previous.get(userId) !== id && previous.get(id) !== userId);
+            pruneBlocks();
+            const match = queue.find((id) => {
+                const other = guestIds.get(id);
+                return !!other && other !== guestId && !guestBlocks.has(pairKey(guestId, other)) &&
+                    !blocked.has(id) && previous.get(userId) !== id && previous.get(id) !== userId;
+            });
             if (!match) {
                 queue.enqueue(userId);
                 return;
@@ -144,8 +166,18 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
                 if (data.block === true) {
                     blocked.add(partner);
                     blocks.get(partner)?.add(userId);
-                    if (typeof ack === "function")
-                        ack("blocked");
+                    pruneBlocks();
+                    const other = guestIds.get(partner);
+                    // Keep the session block even when the longer-lived store is full.
+                    if (other && guestBlocks.size < 100000) {
+                        const key = pairKey(guestId, other);
+                        guestBlocks.delete(key);
+                        guestBlocks.set(key, now() + blockLifetime);
+                        if (typeof ack === "function")
+                            ack("blocked");
+                    }
+                    else if (typeof ack === "function")
+                        ack("session-only");
                 }
                 // Always let people exit immediately. Only delay the next search.
                 endMatch();
@@ -229,6 +261,7 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
             for (const id of blocked)
                 blocks.get(id)?.delete(userId);
             blocks.delete(userId);
+            guestIds.delete(userId);
             delete onlineUsers[userId];
             leaveQueue();
         });

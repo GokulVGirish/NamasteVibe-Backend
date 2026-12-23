@@ -212,6 +212,48 @@ test("rapid Next ends the match immediately and resumes searching automatically"
   assert.deepEqual(await matched, [{ userId: d.id, isMaster: true }]);
 });
 
+test("guest blocks survive both reconnects and expire after 30 days", { timeout: 5000 }, async (t) => {
+  let time = 0;
+  const join = await setup(t, () => time);
+  const a = await join();
+  const b = await join();
+  const cookies = [a, b].map(user => user.issued.split(";")[0]);
+  const leave = async user => {
+    const done = once(user.peer, "disconnect");
+    user.socket.disconnect();
+    await done;
+  };
+  await search(a);
+  await expectMatch(a, b);
+  assert.equal(await a.socket.emitWithAck("find_match", {
+    mode: "text", receiverId: b.id, block: true,
+  }), "blocked");
+  await leave(a);
+  await leave(b);
+  const first = await join(cookies[1]);
+  const second = await join(cookies[0]);
+  await search(first, "video");
+  await search(second, "video");
+  await expectMatch(first, await join(), "video");
+  await expectMatch(second, await join(), "video");
+  await leave(first);
+  await leave(second);
+  time = 30 * 86400000;
+  const returning = await join(cookies[0]);
+  await search(returning);
+  await expectMatch(returning, await join(cookies[1]));
+});
+
+test("two tabs with the same guest cookie cannot match", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join(a.issued.split(";")[0]);
+  await search(a);
+  await search(b);
+  await expectMatch(a, await join());
+  await expectMatch(b, await join());
+});
+
 test("blocks survive intervening matches and switching to video", { timeout: 5000 }, async (t) => {
   const join = await setup(t);
   const a = await join();

@@ -2,22 +2,94 @@ import { Server as SocketIoServer, Socket } from "socket.io";
 import { Server as HttpServer } from "http";
 import { v4 as uuidv4 } from "uuid";
 import Queue from "./queue";
+import { reasons, saveReport } from "./reports";
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import type { IncomingMessage } from "node:http";
 
-const initializeSocket = (server: HttpServer, now = () => performance.now()) => {
+function guestIdentity() {
+  const production = process.env.NODE_ENV === "production";
+  const secret = process.env.GUEST_SESSION_SECRET;
+  if ((production || secret !== undefined) && (!secret || secret.length < 32)) {
+    throw new Error("Set GUEST_SESSION_SECRET to at least 32 random characters");
+  }
+  const key = secret ?? randomBytes(32);
+  const name = production ? "__Host-nv_guest" : "nv_guest_dev";
+  const lifetime = 30 * 24 * 60 * 60;
+  const sign = (value: string) => createHmac("sha256", key).update(value).digest("base64url");
+
+  return (cookies = "") => {
+    const token = cookies.split(";").map(part => part.trim())
+      .find(part => part.startsWith(name + "="))?.slice(name.length + 1);
+    const now = Math.floor(Date.now() / 1000);
+    if (token && /^[a-f0-9]{32}\.\d{10}\.[\w-]{43}$/.test(token)) {
+      const [id, expiry, signature] = token.split(".");
+      const expected = sign(id + "." + expiry);
+      if (Number(expiry) > now && timingSafeEqual(Buffer.from(signature), Buffer.from(expected))) {
+        return { id };
+      }
+    }
+    const id = randomBytes(16).toString("hex");
+    const value = id + "." + (now + lifetime);
+    const cookie = `${name}=${value}.${sign(value)}; Max-Age=${lifetime}; Path=/; HttpOnly; SameSite=Lax`;
+    return { id, cookie: production ? cookie + "; Secure" : cookie };
+  };
+}
+
+function relayFor(id: string) {
+  const secret = process.env.TURN_SHARED_SECRET;
+  const urls = process.env.TURN_URLS?.split(",").map(url => url.trim()).filter(Boolean);
+  if (!secret || !urls?.length || !urls.every(url => /^turns?:[^\s]+$/i.test(url))) return {};
+  const username = `${Math.floor(Date.now() / 1000) + 3600}:${id}`;
+  const credential = createHmac("sha1", secret).update(username).digest("base64");
+  return { relay: { urls, username, credential } };
+}
+
+const initializeSocket = (server: HttpServer, now = () => performance.now(), storeReport = saveReport) => {
   const onlineUsers: Record<string, string> = Object.create(null);
   const queues = { text: new Queue(), video: new Queue() };
   const partners = new Map<string, string>();
   const previous = new Map<string, string>();
+  const blocks = new Map<string, Set<string>>();
   const io = new SocketIoServer(server, {
     cors: {
       origin: process.env.ORIGIN,
+      credentials: true,
       methods: ["GET", "POST"],
     },
   });
 
+  const identify = guestIdentity();
+  const guests = new WeakMap<IncomingMessage, string>();
+  io.engine.on("initial_headers", (headers, request) => {
+    const guest = identify(request.headers.cookie);
+    guests.set(request, guest.id);
+    if (guest.cookie) headers["set-cookie"] = guest.cookie;
+  });
+
   io.on("connection", (socket: Socket) => {
+    socket.data.guestId = guests.get(socket.request);
     
     const userId = uuidv4();
+    const blocked = new Set<string>();
+    let reportAllowedAt = 0;
+    const reported = new Set<string>();
+    socket.on("report", async (data, ack) => {
+      if (typeof ack !== "function") return;
+      const subject = partners.get(userId);
+      if (!subject || subject !== data?.to || !reasons.includes(data?.reason)) return ack("invalid");
+      if (reported.has(subject)) return ack("duplicate");
+      if (now() < reportAllowedAt || reported.size >= 100) return ack("limited");
+      reportAllowedAt = now() + 10000;
+      reported.add(subject);
+      try {
+        await storeReport({ reporter: userId, subject, reason: data.reason, createdAt: new Date() });
+      } catch {
+        reported.delete(subject);
+        return ack("unavailable");
+      }
+      ack("saved");
+    });
+    blocks.set(userId, blocked);
     onlineUsers[userId] = socket.id;
     socket.emit("user_id", userId);
 
@@ -48,7 +120,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       const queue = queues[mode];
 
       const match = queue.find(
-        (id) => previous.get(userId) !== id && previous.get(id) !== userId
+        (id) => !blocked.has(id) && previous.get(userId) !== id && previous.get(id) !== userId
       );
       if (!match) {
         queue.enqueue(userId);
@@ -57,11 +129,12 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       queue.remove(match);
       partners.set(userId, match);
       partners.set(match, userId);
-      socket.emit("match_found", { userId: match, isMaster: true });
-      io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false });
+      const config = (id: string) => mode === "video" ? relayFor(id) : {};
+      socket.emit("match_found", { userId: match, isMaster: true, ...config(userId) });
+      io.to(onlineUsers[match]).emit("match_found", { userId, isMaster: false, ...config(match) });
     };
 
-    socket.on("find_match", (data) => {
+    socket.on("find_match", (data, ack) => {
       const mode: unknown = data?.mode;
       if (mode !== "text" && mode !== "video") return;
       const partner = partners.get(userId);
@@ -69,6 +142,11 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       if (pendingSearch || queues[mode].find((id) => id === userId)) return;
       leaveQueue();
       if (partner) {
+        if (data.block === true) {
+          blocked.add(partner);
+          blocks.get(partner)?.add(userId);
+          if (typeof ack === "function") ack("blocked");
+        }
         // Always let people exit immediately. Only delay the next search.
         endMatch();
         const time = now();
@@ -90,6 +168,10 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
     };
 
     socket.on("candidate", (data) => {
+      const ice = data?.candidate;
+      if (typeof ice?.candidate !== "string" || ice.candidate.length > 4096) return;
+      if (ice.sdpMid != null && typeof ice.sdpMid !== "string") return;
+      if (ice.sdpMLineIndex != null && (!Number.isInteger(ice.sdpMLineIndex) || ice.sdpMLineIndex < 0)) return;
       activePartner(data?.to)?.emit("candidate", {
         candidate: data.candidate,
         from: userId,
@@ -97,9 +179,11 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
       });
     });
     socket.on("offer", (data) => {
+      if (!validDescription(data?.offer, "offer")) return;
       activePartner(data?.to)?.emit("offer", { offer: data.offer, from: userId });
     });
     socket.on("answer", (data) => {
+      if (!validDescription(data?.answer, "answer")) return;
       activePartner(data?.to)?.emit("answer", { answer: data.answer });
     });
     socket.on("message", (data, ack) => {
@@ -133,11 +217,19 @@ const initializeSocket = (server: HttpServer, now = () => performance.now()) => 
     socket.on("disconnect", () => {
       endMatch();
       previous.delete(userId);
+      for (const id of blocked) blocks.get(id)?.delete(userId);
+      blocks.delete(userId);
       delete onlineUsers[userId];
       leaveQueue();
     });
   });
   return io;
 };
+
+function validDescription(value: unknown, type: "offer" | "answer") {
+  return !!value && typeof value === "object" && "type" in value && value.type === type &&
+    "sdp" in value && typeof value.sdp === "string" &&
+    value.sdp.length <= 65536 && value.sdp.trim().length > 0;
+}
 
 export default initializeSocket;

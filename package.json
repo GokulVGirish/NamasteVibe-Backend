@@ -5,7 +5,8 @@
     "start:ts": "tsc -w",
     "start:js": "nodemon dist/main.js",
     "start": "concurrently npm:start:*",
-    "test": "tsc && node --test test/matchmaking.test.cjs"
+    "reports": "node scripts/reports.cjs",
+    "test": "tsc && node --test test/matchmaking.test.cjs test/reports.test.cjs"
   },
   "author": "",
   "license": "ISC",

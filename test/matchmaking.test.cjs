@@ -5,24 +5,79 @@ const { once } = require("node:events");
 const { io: connect } = require("socket.io-client");
 const initializeSocket = require("../dist/frameworks/websocket/socket").default;
 
-async function setup(t, now) {
+// Keep tests independent of the relay configured on a developer's machine.
+delete process.env.TURN_URLS;
+delete process.env.TURN_SHARED_SECRET;
+
+async function setup(t, now, storeReport) {
   const server = createServer();
-  const io = initializeSocket(server, now);
+  const io = initializeSocket(server, now, storeReport);
   server.listen(0, "127.0.0.1");
   await once(server, "listening");
   t.after(() => io.close());
 
-  return async () => {
+  return async (cookie, transport = "websocket") => {
+    let issued;
+    io.engine.once("initial_headers", headers => { issued = headers["set-cookie"]; });
     const socket = connect(`http://127.0.0.1:${server.address().port}`, {
-      transports: ["websocket"],
+      transports: [transport],
+      extraHeaders: cookie ? { Cookie: cookie } : {},
       reconnection: false,
     });
     t.after(() => socket.disconnect());
     const [id] = await once(socket, "user_id");
     const peer = io.sockets.sockets.get(socket.id);
-    return { socket, id, peer };
+    return { socket, id, peer, issued };
   };
 }
+
+test("signed guest cookies survive reconnects without reusing public IDs", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const first = await join(undefined, "polling");
+  assert.match(first.issued, /HttpOnly; SameSite=Lax/);
+  const cookie = first.issued.split(";")[0];
+  const guest = first.peer.data.guestId;
+  assert.match(guest, /^[a-f0-9]{32}$/);
+  assert.notEqual(first.id, guest);
+  first.socket.disconnect();
+  const second = await join(cookie);
+  assert.equal(second.peer.data.guestId, guest);
+  assert.equal(second.issued, undefined);
+  assert.notEqual(second.id, first.id);
+  const changed = await join(cookie.slice(0, -1) + (cookie.endsWith("A") ? "B" : "A"));
+  assert.notEqual(changed.peer.data.guestId, guest);
+  assert.ok(changed.issued);
+});
+
+test("reports require a current match and store only approved fields once", { timeout: 5000 }, async (t) => {
+  const records = [];
+  const join = await setup(t, undefined, async record => records.push(record));
+  const a = await join();
+  const b = await join();
+  const report = (reason, to = b.id) => a.socket.emitWithAck("report", { to, reason, reporter: "fake", message: "private" });
+  assert.equal(await report("spam"), "invalid");
+  await search(a);
+  await expectMatch(a, b);
+  assert.equal(await report("spam", a.id), "invalid");
+  assert.equal(await report("unknown"), "invalid");
+  assert.equal(await report("spam"), "saved");
+  assert.equal(await report("spam"), "duplicate");
+  assert.deepEqual(records, [{ reporter: a.id, subject: b.id, reason: "spam", createdAt: records[0].createdAt }]);
+});
+
+test("failed report writes allow retry after cooldown", { timeout: 5000 }, async (t) => {
+  let time = 0;
+  const join = await setup(t, () => time, async () => { if (!time) throw Error(); });
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const report = () => a.socket.emitWithAck("report", { to: b.id, reason: "spam" });
+  assert.equal(await report(), "unavailable");
+  assert.equal(await report(), "limited");
+  time = 10000;
+  assert.equal(await report(), "saved");
+});
 
 async function search(user, mode = "text", receiverId) {
   // Wait for server processing before sending events from a different client.
@@ -47,9 +102,12 @@ async function relayEvents(sender, recipient) {
   sender.socket.emit("message", null);
   sender.socket.emit("message", { to, message: "  " });
   sender.socket.emit("message", { to, message: "hello" });
-  sender.socket.emit("offer", { to, from: "fake", offer: { type: "offer" } });
+  sender.socket.emit("offer", { to, offer: { type: "answer", sdp: "v=0" } });
+  sender.socket.emit("answer", { to, answer: { type: "answer", sdp: " " } });
+  sender.socket.emit("candidate", { to, candidate: { candidate: "ice", sdpMLineIndex: -1 } });
+  sender.socket.emit("offer", { to, from: "fake", offer: { type: "offer", sdp: "v=0" } });
   sender.socket.emit("candidate", { to, from: "fake", candidate: { candidate: "ice" } });
-  sender.socket.emit("answer", { to, answer: { type: "answer" } });
+  sender.socket.emit("answer", { to, answer: { type: "answer", sdp: "v=0" } });
   // Flush both directions in packet order without relying on sleeps.
   const processed = once(sender.peer, "typing");
   sender.socket.emit("typing", to);
@@ -72,9 +130,9 @@ test("only current partners can exchange chat and signaling events", { timeout: 
   assert.deepEqual(await relayEvents(a, other), []);
   assert.deepEqual(await relayEvents(a, b), [
     ["message", "hello"],
-    ["offer", { from: a.id, offer: { type: "offer" } }],
+    ["offer", { from: a.id, offer: { type: "offer", sdp: "v=0" } }],
     ["candidate", { from: a.id, to: b.id, candidate: { candidate: "ice" } }],
-    ["answer", { answer: { type: "answer" } }],
+    ["answer", { answer: { type: "answer", sdp: "v=0" } }],
     ["typing"],
   ]);
   const notified = once(b.socket, "handle-next");
@@ -154,6 +212,31 @@ test("rapid Next ends the match immediately and resumes searching automatically"
   assert.deepEqual(await matched, [{ userId: d.id, isMaster: true }]);
 });
 
+test("blocks survive intervening matches and switching to video", { timeout: 5000 }, async (t) => {
+  const join = await setup(t);
+  const a = await join();
+  const b = await join();
+  await search(a);
+  await expectMatch(a, b);
+  const ended = once(b.socket, "handle-next");
+  assert.equal(await a.socket.emitWithAck("find_match", {
+    mode: "text", receiverId: b.id, block: true,
+  }), "blocked");
+  await ended;
+  for (const user of [a, b]) {
+    if (user === b) await search(b);
+    const temporary = await join();
+    await expectMatch(user, temporary);
+    const left = once(user.socket, "handle-next");
+    temporary.socket.disconnect();
+    await left;
+  }
+  await search(b, "video");
+  await search(a, "video");
+  await expectMatch(b, await join(), "video");
+  await expectMatch(a, await join(), "video");
+});
+
 test("disconnect notifies the partner who can then rematch", { timeout: 5000 }, async (t) => {
   const join = await setup(t);
   const a = await join();
@@ -180,6 +263,33 @@ test("Next keeps both former partners waiting for different users", { timeout: 5
   await search(b);
   await expectMatch(a, await join());
   await expectMatch(b, await join());
+});
+
+test("only video matches receive separate temporary TURN credentials", { timeout: 5000 }, async (t) => {
+  process.env.TURN_URLS = "turn:relay.example.org:3478, turns:relay.example.org:5349";
+  process.env.TURN_SHARED_SECRET = "test-only";
+  t.after(() => {
+    delete process.env.TURN_URLS;
+    delete process.env.TURN_SHARED_SECRET;
+  });
+  const join = await setup(t);
+  const text = await join();
+  await search(text);
+  await expectMatch(text, await join());
+  const a = await join();
+  const b = await join();
+  const events = [a, b].map(user => once(user.socket, "match_found"));
+  await search(a, "video");
+  await search(b, "video");
+  for (const [i, user] of [a, b].entries()) {
+    const [{ relay }] = await events[i];
+    assert.equal(relay.urls.length, 2);
+    const [expiry, id] = relay.username.split(":");
+    assert.equal(id, user.id);
+    assert.ok(Math.abs(Number(expiry) - Date.now() / 1000 - 3600) < 6);
+    assert.equal(relay.credential, require("node:crypto").createHmac("sha1", "test-only")
+      .update(relay.username).digest("base64"));
+  }
 });
 
 test("text and video searches match independently", { timeout: 5000 }, async (t) => {

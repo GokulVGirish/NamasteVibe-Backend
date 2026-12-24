@@ -2,6 +2,7 @@
   "name": "namastevibe-backend",
   "version": "1.0.0",
   "scripts": {
+    "test:moderation": "tsc && node --test test/moderation.mongo.cjs",
     "start:ts": "tsc -w",
     "start:js": "nodemon dist/main.js",
     "start": "concurrently npm:start:*",
@@ -24,6 +25,7 @@
     "@types/express": "^5.0.0",
     "@types/node": "^22.9.0",
     "concurrently": "^9.1.0",
+    "mongodb-memory-server-core": "^10.4.3",
     "nodemon": "^3.1.7",
     "socket.io-client": "^4.8.1",
     "typescript": "^5.6.3"

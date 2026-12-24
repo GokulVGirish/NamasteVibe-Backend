@@ -1,11 +1,17 @@
 "use strict";
 Object.defineProperty(exports, "__esModule", { value: true });
 exports.reasons = void 0;
+exports.closeReportStore = closeReportStore;
 exports.suspendedGuests = suspendedGuests;
 exports.saveReport = saveReport;
 const mongodb_1 = require("mongodb");
 exports.reasons = ["spam", "harassment", "sexual-content", "child-safety", "other"];
 let client;
+async function closeReportStore() {
+    const current = client;
+    client = undefined;
+    await current?.close();
+}
 function reports() {
     const uri = process.env.MONGODB_URI;
     if (!uri)

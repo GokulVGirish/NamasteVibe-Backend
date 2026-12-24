@@ -12,6 +12,12 @@ type Report = {
 
 let client: MongoClient | undefined;
 
+export async function closeReportStore() {
+  const current = client;
+  client = undefined;
+  await current?.close();
+}
+
 function reports() {
   const uri = process.env.MONGODB_URI;
   if (!uri) throw new Error("Report storage unavailable");

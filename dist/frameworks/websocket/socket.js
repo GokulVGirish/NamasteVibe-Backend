@@ -53,6 +53,24 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
     const previous = new Map();
     const blocks = new Map();
     const guestIds = new Map();
+    const connectionsPerGuest = new Map();
+    let presenceUpdate;
+    function updatePresence(guest, delta) {
+        const count = (connectionsPerGuest.get(guest) ?? 0) + delta;
+        if (count > 0)
+            connectionsPerGuest.set(guest, count);
+        else
+            connectionsPerGuest.delete(guest);
+        // Combine bursts of joins and departures into one broadcast.
+        if (presenceUpdate)
+            return;
+        presenceUpdate = setTimeout(() => {
+            presenceUpdate = undefined;
+            io.emit("online-count", connectionsPerGuest.size);
+        }, 500);
+        presenceUpdate.unref();
+    }
+    server.once("close", () => clearTimeout(presenceUpdate));
     const guestBlocks = new Map();
     const blockLifetime = 30 * 24 * 60 * 60 * 1000;
     const pairKey = (a, b) => a < b ? a + ":" + b : b + ":" + a;
@@ -127,6 +145,7 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
         socket.data.guestId = guestId;
         const userId = (0, uuid_1.v4)();
         guestIds.set(userId, guestId);
+        updatePresence(guestId, 1);
         const blocked = new Set();
         let reportAllowedAt = 0;
         const reported = new Set();
@@ -308,6 +327,7 @@ const initializeSocket = (server, now = () => performance.now(), storeReport = r
                 blocks.get(id)?.delete(userId);
             blocks.delete(userId);
             guestIds.delete(userId);
+            updatePresence(guestId, -1);
             delete onlineUsers[userId];
             leaveQueue();
         });

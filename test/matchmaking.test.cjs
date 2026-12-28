@@ -141,7 +141,7 @@ async function relayEvents(sender, recipient) {
   recipient.peer.emit("test-flush");
   await flushed;
   recipient.socket.offAny(collect);
-  return events.filter(([name]) => name !== "test-flush");
+  return events.filter(([name]) => name !== "test-flush" && name !== "online-count");
 }
 
 test("only current partners can exchange chat and signaling events", { timeout: 5000 }, async (t) => {
@@ -267,6 +267,21 @@ test("guest blocks survive both reconnects and expire after 30 days", { timeout:
   const returning = await join(cookies[0]);
   await search(returning);
   await expectMatch(returning, await join(cookies[1]));
+});
+
+test("online count includes a guest until their last tab closes", { timeout: 8000 }, async t => {
+  const join = await setup(t);
+  const viewer = await join();
+  const count = () => once(viewer.socket, "online-count");
+  assert.deepEqual(await count(), [1]);
+  const guest = await join();
+  assert.deepEqual(await count(), [2]);
+  const tab = await join(guest.issued.split(";")[0]);
+  assert.deepEqual(await count(), [2]);
+  guest.socket.disconnect();
+  assert.deepEqual(await count(), [2]);
+  tab.socket.disconnect();
+  assert.deepEqual(await count(), [1]);
 });
 
 test("two tabs with the same guest cookie cannot match", { timeout: 5000 }, async (t) => {

@@ -55,6 +55,21 @@ const initializeSocket = (server: HttpServer, now = () => performance.now(), sto
   const previous = new Map<string, string>();
   const blocks = new Map<string, Set<string>>();
   const guestIds = new Map<string, string>();
+  const connectionsPerGuest = new Map<string, number>();
+  let presenceUpdate: NodeJS.Timeout | undefined;
+  function updatePresence(guest: string, delta: 1 | -1) {
+    const count = (connectionsPerGuest.get(guest) ?? 0) + delta;
+    if (count > 0) connectionsPerGuest.set(guest, count);
+    else connectionsPerGuest.delete(guest);
+    // Combine bursts of joins and departures into one broadcast.
+    if (presenceUpdate) return;
+    presenceUpdate = setTimeout(() => {
+      presenceUpdate = undefined;
+      io.emit("online-count", connectionsPerGuest.size);
+    }, 500);
+    presenceUpdate.unref();
+  }
+  server.once("close", () => clearTimeout(presenceUpdate));
   const guestBlocks = new Map<string, number>();
   const blockLifetime = 30 * 24 * 60 * 60 * 1000;
   const pairKey = (a: string, b: string) => a < b ? a + ":" + b : b + ":" + a;
@@ -125,6 +140,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now(), sto
     
     const userId = uuidv4();
     guestIds.set(userId, guestId);
+    updatePresence(guestId, 1);
     const blocked = new Set<string>();
     let reportAllowedAt = 0;
     const reported = new Set<string>();
@@ -289,6 +305,7 @@ const initializeSocket = (server: HttpServer, now = () => performance.now(), sto
       for (const id of blocked) blocks.get(id)?.delete(userId);
       blocks.delete(userId);
       guestIds.delete(userId);
+      updatePresence(guestId, -1);
       delete onlineUsers[userId];
       leaveQueue();
     });

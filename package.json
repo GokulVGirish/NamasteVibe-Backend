@@ -2,6 +2,8 @@
   "name": "namastevibe-backend",
   "version": "1.0.0",
   "scripts": {
+    "build": "tsc",
+    "start:compiled": "node dist/main.js",
     "test:moderation": "tsc && node --test test/moderation.mongo.cjs",
     "start:ts": "tsc -w",
     "start:js": "nodemon dist/main.js",

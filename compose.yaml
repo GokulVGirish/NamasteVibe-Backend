@@ -1,0 +1,54 @@
+# Local development only. Keep the frontend checkout beside this repository.
+services:
+  mongo:
+    image: mongo:7.0
+    volumes:
+      - reports:/data/db
+    networks: [database]
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--eval", "quit(db.adminCommand({ping:1}).ok ? 0 : 1)"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+      start_period: 20s
+
+  backend:
+    build:
+      context: .
+    depends_on:
+      mongo:
+        condition: service_healthy
+    networks: [default, database]
+    ports:
+      - "127.0.0.1:5000:5000"
+    environment:
+      NODE_ENV: development
+      PORT: "5000"
+      ORIGIN: http://localhost:3000
+      GUEST_SESSION_SECRET: ${GUEST_SESSION_SECRET:?Set GUEST_SESSION_SECRET in the backend .env}
+      MONGODB_URI: mongodb://mongo:27017/namastevibe
+      TURN_URLS: ${TURN_URLS:-}
+      TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
+    healthcheck:
+      test: ["CMD", "node", "-e", "require('node:net').connect(5000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  frontend:
+    build:
+      context: ../NamasteVibe-Frontend
+      args:
+        NEXT_PUBLIC_SERVER_URL: http://localhost:5000
+    depends_on:
+      backend:
+        condition: service_healthy
+    ports:
+      - "127.0.0.1:3000:3000"
+
+networks:
+  database:
+    internal: true
+
+volumes:
+  reports:

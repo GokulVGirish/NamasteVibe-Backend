@@ -1,6 +1,7 @@
 # Local development only. Keep the frontend checkout beside this repository.
 services:
   mongo:
+    restart: "on-failure:3"
     image: mongo:7.0
     volumes:
       - reports:/data/db
@@ -13,6 +14,7 @@ services:
       start_period: 20s
 
   backend:
+    restart: "on-failure:3"
     build:
       context: .
     depends_on:
@@ -30,12 +32,13 @@ services:
       TURN_URLS: ${TURN_URLS:-}
       TURN_SHARED_SECRET: ${TURN_SHARED_SECRET:-}
     healthcheck:
-      test: ["CMD", "node", "-e", "require('node:net').connect(5000,'127.0.0.1').on('connect',()=>process.exit(0)).on('error',()=>process.exit(1))"]
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:5000/health/ready').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
       interval: 5s
-      timeout: 3s
+      timeout: 8s
       retries: 10
 
   frontend:
+    restart: "on-failure:3"
     build:
       context: ../NamasteVibe-Frontend
       args:
@@ -45,6 +48,12 @@ services:
         condition: service_healthy
     ports:
       - "127.0.0.1:3000:3000"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/',{redirect:'error'}).then(r=>process.exit(r.status===200?0:1)).catch(()=>process.exit(1))"]
+      interval: 15s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
 
 networks:
   database:

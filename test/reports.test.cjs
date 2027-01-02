@@ -3,6 +3,32 @@ const assert = require("node:assert/strict");
 const { ObjectId } = require("mongodb");
 const review = require("../scripts/reports.cjs");
 
+test("readiness follows admission policy while liveness stays available", async t => {
+  const original = { ...process.env };
+  process.env.MONGODB_URI = "";
+  process.env.NODE_ENV = "test";
+  process.env.GUEST_SESSION_SECRET = "local-health-test-secret-for-tests-only";
+  const { default: server, io } = require("../dist/frameworks/express/app");
+  t.after(async () => {
+    await io.close();
+    process.env = original;
+  });
+  server.listen(0, "127.0.0.1");
+  await require("node:events").once(server, "listening");
+  const check = async (endpoint, status) => {
+    const response = await fetch(`http://127.0.0.1:${server.address().port}/health/${endpoint}`);
+    assert.equal(response.status, status);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    await response.text();
+  };
+  await check("ready", 200);
+  process.env.NODE_ENV = "production";
+  await check("ready", 503);
+  await check("live", 200);
+  process.env.NODE_ENV = "test";
+  await check("ready", 200);
+});
+
 test("24-hour suspension requires a pending report with a guest key", async () => {
   const start = Date.now();
   const id = new ObjectId();
